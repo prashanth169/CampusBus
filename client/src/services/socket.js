@@ -7,7 +7,7 @@ export const initSocket = (token) => {
     socket.disconnect();
   }
 
-  socket = io(window.location.origin, {
+  socket = io('https://campusbus-ov81.onrender.com', {
     auth: { token },
     reconnection: true,
     reconnectionAttempts: 10,
@@ -20,7 +20,7 @@ export const initSocket = (token) => {
 export const getSocket = () => {
   if (!socket) {
     const token = localStorage.getItem('campusbus_token');
-    socket = io(window.location.origin, {
+    socket = io('https://campusbus-ov81.onrender.com', {
       auth: { token },
       reconnection: true,
       reconnectionAttempts: 10,
