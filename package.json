@@ -1,0 +1,27 @@
+{
+  "name": "campusbus",
+  "version": "1.0.0",
+  "description": "CampusBus - Smart College Bus Tracking System",
+  "main": "server/server.js",
+  "scripts": {
+    "server": "cd server && npm start",
+    "server:dev": "cd server && npm run dev",
+    "client": "cd client && npm run dev",
+    "seed": "cd server && npm run seed",
+    "build:client": "cd client && npm run build"
+  },
+  "keywords": [
+    "campusbus",
+    "bus-tracking",
+    "gps",
+    "realtime",
+    "socketio",
+    "leaflet",
+    "google-maps",
+    "react",
+    "nodejs",
+    "express"
+  ],
+  "author": "CampusBus Team",
+  "license": "ISC"
+}

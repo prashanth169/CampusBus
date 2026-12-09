@@ -1,0 +1,317 @@
+import React, { useState, useEffect } from 'react';
+import { studentAPI, routeAPI } from '../../services/api';
+import UniversalMap from '../../components/UniversalMap';
+import {
+  Compass,
+  MapPin,
+  Clock,
+  Bus,
+  Search,
+  CheckCircle2,
+  ArrowRight,
+  Calendar,
+  Navigation,
+} from 'lucide-react';
+import { Link } from 'react-router-dom';
+
+const QUICK_SEARCH_LOCALITIES = [
+  'Mehdipatnam',
+  'Lakdikapool',
+  'Gachibowli',
+  'Punjagutta',
+  'Uppal X Roads',
+  'LB Nagar',
+  'Dilsukhnagar',
+  'Ameerpet',
+  'Secunderabad',
+  'Attapur',
+];
+
+export default function MyRoute() {
+  const [myData, setMyData] = useState(null);
+  const [allRoutes, setAllRoutes] = useState([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedRoute, setSelectedRoute] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    loadInitialData();
+  }, []);
+
+  const loadInitialData = async () => {
+    try {
+      const [meRes, routesRes] = await Promise.all([
+        studentAPI.getMyDashboard().catch(() => ({ data: { success: false } })),
+        routeAPI.getAll(),
+      ]);
+
+      if (meRes.data?.success) {
+        setMyData(meRes.data);
+      }
+
+      if (routesRes.data?.success) {
+        setAllRoutes(routesRes.data.routes);
+        if (meRes.data?.route?._id) {
+          const matched = routesRes.data.routes.find((r) => r._id === meRes.data.route._id);
+          setSelectedRoute(matched || routesRes.data.routes[0] || null);
+        } else if (routesRes.data.routes.length > 0) {
+          setSelectedRoute(routesRes.data.routes[0]);
+        }
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Client-side instant filtering across bus number, starting location, stop name, destination, area/locality
+  const matchingRoutes = allRoutes.filter((r) => {
+    if (!searchQuery.trim()) return true;
+    const term = searchQuery.trim().toLowerCase();
+
+    const headerMatch =
+      r.busNumber?.toLowerCase().includes(term) ||
+      r.code?.toLowerCase().includes(term) ||
+      r.name?.toLowerCase().includes(term) ||
+      r.startingLocation?.toLowerCase().includes(term) ||
+      r.destination?.toLowerCase().includes(term);
+
+    const stopMatch = (r.stops || []).some((s) => {
+      const st = s.stop;
+      if (!st) return false;
+      return (
+        st.name?.toLowerCase().includes(term) ||
+        st.area?.toLowerCase().includes(term) ||
+        st.address?.toLowerCase().includes(term) ||
+        st.landmark?.toLowerCase().includes(term)
+      );
+    });
+
+    return headerMatch || stopMatch;
+  });
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-20">
+        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
+      </div>
+    );
+  }
+
+  const assignedStop = myData?.assignedStop;
+  const myBus = myData?.bus;
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Academic Year */}
+      <div className="bg-white p-5 sm:p-6 rounded-2xl border border-campus-border shadow-soft flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+        <div>
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-50 text-campus-royal text-[11px] font-bold mb-1.5">
+            <Calendar className="w-3 h-3" />
+            Vasavi College of Engineering (VCE) • Academic Year 2026–27
+          </div>
+          <h1 className="text-lg sm:text-xl font-bold text-campus-navy">
+            Official Bus Routes & Stop Search
+          </h1>
+          <p className="text-xs text-campus-muted mt-0.5">
+            Search by bus number, starting point, stop name, locality, or destination (Ibrahimbagh, Hyderabad).
+          </p>
+        </div>
+
+        {myBus && (
+          <div className="w-full md:w-auto flex items-center justify-between md:justify-end gap-3 bg-slate-50 px-4 py-2.5 rounded-xl border border-campus-border">
+            <div className="text-xs">
+              <span className="text-campus-muted block text-[11px]">Your Assigned Bus</span>
+              <span className="font-bold text-campus-navy">{myBus.busNumber}</span>
+              {assignedStop && <span className="text-campus-teal ml-1.5 font-semibold">• {assignedStop.name}</span>}
+            </div>
+            <Link
+              to="/student/tracking"
+              className="px-3 py-1.5 rounded-lg bg-campus-royal text-white text-xs font-bold flex items-center gap-1 shrink-0"
+            >
+              <Navigation className="w-3.5 h-3.5" />
+              Track Live
+            </Link>
+          </div>
+        )}
+      </div>
+
+      {/* Search Bar & Quick Locality Filters */}
+      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft space-y-3">
+        <div className="relative">
+          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search stop (e.g. Mehdipatnam), bus number (BUS 14, 15A), or area (Secunderabad, Uppal)..."
+            className="w-full pl-10 pr-20 py-3 text-xs sm:text-sm rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal transition"
+          />
+          {searchQuery && (
+            <button
+              onClick={() => setSearchQuery('')}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-campus-royal hover:underline px-2 py-1"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-semibold text-campus-muted mr-1">Popular Stops:</span>
+          {QUICK_SEARCH_LOCALITIES.map((loc) => (
+            <button
+              key={loc}
+              type="button"
+              onClick={() => setSearchQuery(loc)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                searchQuery.toLowerCase() === loc.toLowerCase()
+                  ? 'bg-campus-navy text-white border-campus-navy'
+                  : 'bg-slate-50 text-campus-dark border-campus-border hover:bg-blue-50 hover:border-campus-royal'
+              }`}
+            >
+              {loc}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Interactive Road Map for Selected Route */}
+      {selectedRoute && (
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span
+                className="w-3.5 h-3.5 rounded-full shrink-0"
+                style={{ backgroundColor: selectedRoute.color || '#2563EB' }}
+              ></span>
+              <div>
+                <h2 className="text-sm font-bold text-campus-navy">{selectedRoute.name}</h2>
+                <p className="text-[11px] text-campus-muted">
+                  Morning Pickup: <strong>{selectedRoute.morningPickupTime}</strong> • Evening Departure:{' '}
+                  <strong>{selectedRoute.eveningDepartureTime}</strong> • {selectedRoute.distanceKm} km road distance
+                </p>
+              </div>
+            </div>
+            <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-100 text-campus-navy self-start sm:self-center">
+              {selectedRoute.stops?.length || 0} Official Stops
+            </span>
+          </div>
+
+          <UniversalMap
+            stops={selectedRoute.stops || []}
+            roadGeometry={selectedRoute.roadGeometry || []}
+            routeColor={selectedRoute.color || '#2563EB'}
+            routingStatus={selectedRoute.routingStatus || 'ok'}
+            routingError={selectedRoute.routingError || ''}
+            busNumber={selectedRoute.busNumber || 'VCE'}
+            highlightStopName={searchQuery.trim() || assignedStop?.name || ''}
+            height="380px"
+          />
+        </div>
+      )}
+
+      {/* Matching Routes List (Mobile-First Cards) */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between px-1">
+          <h2 className="text-sm font-bold text-campus-navy">
+            {searchQuery.trim()
+              ? `Buses Passing Through / Matching "${searchQuery.trim()}" (${matchingRoutes.length})`
+              : `All Official VCE College Bus Routes (${matchingRoutes.length})`}
+          </h2>
+        </div>
+
+        {matchingRoutes.length === 0 ? (
+          <div className="bg-white p-10 rounded-2xl border border-campus-border text-center text-xs text-campus-muted">
+            No bus routes matched "{searchQuery}". Try searching another Hyderabad locality like Mehdipatnam, Tarnaka, LB Nagar, or Gachibowli.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4">
+            {matchingRoutes.map((route) => {
+              const isSelected = selectedRoute?._id === route._id;
+              return (
+                <div
+                  key={route._id}
+                  onClick={() => setSelectedRoute(route)}
+                  className={`bg-white p-4 sm:p-5 rounded-2xl border transition cursor-pointer shadow-soft ${
+                    isSelected ? 'border-campus-royal ring-2 ring-campus-royal/15' : 'border-campus-border hover:border-slate-300'
+                  }`}
+                >
+                  {/* Card Header */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-campus-border">
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className="px-2.5 py-1 rounded-lg text-white text-xs font-bold shrink-0"
+                        style={{ backgroundColor: route.color || '#2563EB' }}
+                      >
+                        {route.busNumber || route.code}
+                      </span>
+                      <div>
+                        <h3 className="font-bold text-sm text-campus-navy">{route.name}</h3>
+                        <p className="text-[11px] text-campus-muted">
+                          Start: <strong>{route.startingLocation}</strong> → Destination: <strong>VCE, Ibrahimbagh</strong>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        Morning: {route.morningPickupTime}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-lg bg-blue-50 text-campus-royal border border-blue-200 font-semibold flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        Evening: {route.eveningDepartureTime}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Complete Ordered Intermediate Stops Sequence */}
+                  <div className="mt-3">
+                    <div className="text-[11px] font-semibold text-campus-muted mb-2">
+                      Complete Stop Sequence ({route.stops?.length || 0} stops):
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(route.stops || []).map((s, idx) => {
+                        const stName = s.stop?.name || '';
+                        const stArea = s.stop?.area || '';
+                        const isSearchHit =
+                          searchQuery.trim() &&
+                          (stName.toLowerCase().includes(searchQuery.trim().toLowerCase()) ||
+                            stArea.toLowerCase().includes(searchQuery.trim().toLowerCase()));
+                        const isMyStop = assignedStop && s.stop?._id === assignedStop._id;
+
+                        return (
+                          <React.Fragment key={idx}>
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border ${
+                                isSearchHit
+                                  ? 'bg-amber-100 text-amber-900 border-amber-400 font-bold'
+                                  : isMyStop
+                                  ? 'bg-campus-royal text-white border-campus-royal font-bold'
+                                  : stName === 'VCE'
+                                  ? 'bg-rose-50 text-rose-800 border-rose-200 font-bold'
+                                  : 'bg-slate-50 text-campus-dark border-campus-border'
+                              }`}
+                            >
+                              <span className="opacity-65">{idx + 1}.</span>
+                              {stName}
+                            </span>
+                            {idx < route.stops.length - 1 && (
+                              <span className="text-slate-400 text-[10px]">→</span>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
