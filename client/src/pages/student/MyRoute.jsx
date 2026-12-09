@@ -1,17 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { studentAPI, routeAPI } from '../../services/api';
+import { studentAPI, routeAPI, collegeAPI } from '../../services/api';
 import UniversalMap from '../../components/UniversalMap';
-import {
-  Compass,
-  MapPin,
-  Clock,
-  Bus,
-  Search,
-  CheckCircle2,
-  ArrowRight,
-  Calendar,
-  Navigation,
-} from 'lucide-react';
+import SearchableSelect from '../../components/SearchableSelect';
+import { Clock, Search, Calendar, Navigation } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
 const QUICK_SEARCH_LOCALITIES = [
@@ -29,6 +20,8 @@ const QUICK_SEARCH_LOCALITIES = [
 
 export default function MyRoute() {
   const [myData, setMyData] = useState(null);
+  const [colleges, setColleges] = useState([]);
+  const [selectedCollegeId, setSelectedCollegeId] = useState('');
   const [allRoutes, setAllRoutes] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRoute, setSelectedRoute] = useState(null);
@@ -38,17 +31,26 @@ export default function MyRoute() {
     loadInitialData();
   }, []);
 
+  useEffect(() => {
+    if (!loading) {
+      loadRoutesForCollege(selectedCollegeId);
+    }
+  }, [selectedCollegeId]);
+
   const loadInitialData = async () => {
     try {
-      const [meRes, routesRes] = await Promise.all([
+      const [meRes, colRes] = await Promise.all([
         studentAPI.getMyDashboard().catch(() => ({ data: { success: false } })),
-        routeAPI.getAll(),
+        collegeAPI.getAll(),
       ]);
 
-      if (meRes.data?.success) {
-        setMyData(meRes.data);
-      }
+      if (meRes.data?.success) setMyData(meRes.data);
+      if (colRes.data?.success) setColleges(colRes.data.colleges || []);
 
+      const defaultColId = meRes.data?.college?._id || meRes.data?.student?.collegeId?._id || '';
+      if (defaultColId) setSelectedCollegeId(String(defaultColId));
+
+      const routesRes = await routeAPI.getAll(defaultColId ? { collegeId: defaultColId } : {});
       if (routesRes.data?.success) {
         setAllRoutes(routesRes.data.routes);
         if (meRes.data?.route?._id) {
@@ -65,7 +67,18 @@ export default function MyRoute() {
     }
   };
 
-  // Client-side instant filtering across bus number, starting location, stop name, destination, area/locality
+  const loadRoutesForCollege = async (collegeId) => {
+    try {
+      const routesRes = await routeAPI.getAll(collegeId ? { collegeId } : {});
+      if (routesRes.data?.success) {
+        setAllRoutes(routesRes.data.routes);
+        setSelectedRoute(routesRes.data.routes[0] || null);
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
   const matchingRoutes = allRoutes.filter((r) => {
     if (!searchQuery.trim()) return true;
     const term = searchQuery.trim().toLowerCase();
@@ -74,6 +87,7 @@ export default function MyRoute() {
       r.busNumber?.toLowerCase().includes(term) ||
       r.code?.toLowerCase().includes(term) ||
       r.name?.toLowerCase().includes(term) ||
+      r.collegeId?.collegeName?.toLowerCase().includes(term) ||
       r.startingLocation?.toLowerCase().includes(term) ||
       r.destination?.toLowerCase().includes(term);
 
@@ -104,18 +118,17 @@ export default function MyRoute() {
 
   return (
     <div className="space-y-5">
-      {/* Header & Academic Year */}
       <div className="bg-white p-5 sm:p-6 rounded-2xl border border-campus-border shadow-soft flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div>
           <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-50 text-campus-royal text-[11px] font-bold mb-1.5">
             <Calendar className="w-3 h-3" />
-            Vasavi College of Engineering (VCE) • Academic Year 2026–27
+            Multi-College Bus Routes • Academic Year 2026–27
           </div>
           <h1 className="text-lg sm:text-xl font-bold text-campus-navy">
-            Official Bus Routes & Stop Search
+            College Bus Routes & Stop Search
           </h1>
           <p className="text-xs text-campus-muted mt-0.5">
-            Search by bus number, starting point, stop name, locality, or destination (Ibrahimbagh, Hyderabad).
+            Filter by college and search by bus number, starting point, stop name, or locality.
           </p>
         </div>
 
@@ -137,25 +150,38 @@ export default function MyRoute() {
         )}
       </div>
 
-      {/* Search Bar & Quick Locality Filters */}
+      {/* College Filter + Search Bar */}
       <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft space-y-3">
-        <div className="relative">
-          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search stop (e.g. Mehdipatnam), bus number (BUS 14, 15A), or area (Secunderabad, Uppal)..."
-            className="w-full pl-10 pr-20 py-3 text-xs sm:text-sm rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal transition"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-campus-royal hover:underline px-2 py-1"
-            >
-              Clear
-            </button>
-          )}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div>
+            <SearchableSelect
+              options={colleges}
+              value={selectedCollegeId}
+              onChange={setSelectedCollegeId}
+              allowClear
+              clearLabel="All Colleges"
+              placeholder="All Colleges"
+              searchPlaceholder="Search college..."
+            />
+          </div>
+          <div className="md:col-span-2 relative">
+            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search stop (e.g. Mehdipatnam), bus number (BUS 14, 15A), or area..."
+              className="w-full pl-10 pr-20 py-2.5 text-xs sm:text-sm rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal transition"
+            />
+            {searchQuery && (
+              <button
+                onClick={() => setSearchQuery('')}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-campus-royal hover:underline px-2 py-1"
+              >
+                Clear
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -177,7 +203,6 @@ export default function MyRoute() {
         </div>
       </div>
 
-      {/* Interactive Road Map for Selected Route */}
       {selectedRoute && (
         <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -187,7 +212,14 @@ export default function MyRoute() {
                 style={{ backgroundColor: selectedRoute.color || '#2563EB' }}
               ></span>
               <div>
-                <h2 className="text-sm font-bold text-campus-navy">{selectedRoute.name}</h2>
+                <h2 className="text-sm font-bold text-campus-navy">
+                  {selectedRoute.name}
+                  {selectedRoute.collegeId?.collegeName && (
+                    <span className="ml-2 text-xs font-semibold text-campus-teal">
+                      ({selectedRoute.collegeId.collegeName})
+                    </span>
+                  )}
+                </h2>
                 <p className="text-[11px] text-campus-muted">
                   Morning Pickup: <strong>{selectedRoute.morningPickupTime}</strong> • Evening Departure:{' '}
                   <strong>{selectedRoute.eveningDepartureTime}</strong> • {selectedRoute.distanceKm} km road distance
@@ -205,26 +237,25 @@ export default function MyRoute() {
             routeColor={selectedRoute.color || '#2563EB'}
             routingStatus={selectedRoute.routingStatus || 'ok'}
             routingError={selectedRoute.routingError || ''}
-            busNumber={selectedRoute.busNumber || 'VCE'}
+            busNumber={selectedRoute.busNumber || selectedRoute.code || 'BUS'}
             highlightStopName={searchQuery.trim() || assignedStop?.name || ''}
             height="380px"
           />
         </div>
       )}
 
-      {/* Matching Routes List (Mobile-First Cards) */}
       <div className="space-y-3">
         <div className="flex items-center justify-between px-1">
           <h2 className="text-sm font-bold text-campus-navy">
             {searchQuery.trim()
-              ? `Buses Passing Through / Matching "${searchQuery.trim()}" (${matchingRoutes.length})`
-              : `All Official VCE College Bus Routes (${matchingRoutes.length})`}
+              ? `Routes Matching "${searchQuery.trim()}" (${matchingRoutes.length})`
+              : `College Bus Routes (${matchingRoutes.length})`}
           </h2>
         </div>
 
         {matchingRoutes.length === 0 ? (
           <div className="bg-white p-10 rounded-2xl border border-campus-border text-center text-xs text-campus-muted">
-            No bus routes matched "{searchQuery}". Try searching another Hyderabad locality like Mehdipatnam, Tarnaka, LB Nagar, or Gachibowli.
+            No bus routes matched your filter. Try selecting another college or clearing the search term.
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4">
@@ -238,7 +269,6 @@ export default function MyRoute() {
                     isSelected ? 'border-campus-royal ring-2 ring-campus-royal/15' : 'border-campus-border hover:border-slate-300'
                   }`}
                 >
-                  {/* Card Header */}
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-campus-border">
                     <div className="flex items-center gap-2.5">
                       <span
@@ -250,7 +280,10 @@ export default function MyRoute() {
                       <div>
                         <h3 className="font-bold text-sm text-campus-navy">{route.name}</h3>
                         <p className="text-[11px] text-campus-muted">
-                          Start: <strong>{route.startingLocation}</strong> → Destination: <strong>VCE, Ibrahimbagh</strong>
+                          {route.collegeId?.collegeName && (
+                            <span className="text-campus-teal font-semibold mr-2">{route.collegeId.collegeName} •</span>
+                          )}
+                          Start: <strong>{route.startingLocation}</strong> → Destination: <strong>{route.destination}</strong>
                         </p>
                       </div>
                     </div>
@@ -267,7 +300,6 @@ export default function MyRoute() {
                     </div>
                   </div>
 
-                  {/* Complete Ordered Intermediate Stops Sequence */}
                   <div className="mt-3">
                     <div className="text-[11px] font-semibold text-campus-muted mb-2">
                       Complete Stop Sequence ({route.stops?.length || 0} stops):
@@ -290,8 +322,6 @@ export default function MyRoute() {
                                   ? 'bg-amber-100 text-amber-900 border-amber-400 font-bold'
                                   : isMyStop
                                   ? 'bg-campus-royal text-white border-campus-royal font-bold'
-                                  : stName === 'VCE'
-                                  ? 'bg-rose-50 text-rose-800 border-rose-200 font-bold'
                                   : 'bg-slate-50 text-campus-dark border-campus-border'
                               }`}
                             >

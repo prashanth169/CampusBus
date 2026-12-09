@@ -1,20 +1,33 @@
 const Notification = require('../models/Notification');
 const { createAndSendNotification } = require('../services/notificationService');
+const { resolveAdminCollegeScope } = require('../middleware/auth');
 
 /**
- * Get notifications for current user
+ * Get notifications for current user (scoped to user's college or global broadcasts)
  * GET /api/notifications
  */
 exports.getNotifications = async (req, res) => {
   try {
     const user = req.user;
-    const query = {
-      $or: [
-        { targetRole: 'all' },
-        { targetRole: user.role },
-        { targetUsers: user._id },
-      ],
+    const roleClause = {
+      $or: [{ targetRole: 'all' }, { targetRole: user.role }, { targetUsers: user._id }],
     };
+
+    const query =
+      user.role === 'superadmin'
+        ? roleClause
+        : {
+            $and: [
+              roleClause,
+              {
+                $or: [
+                  { collegeId: null },
+                  ...(user.collegeId ? [{ collegeId: user.collegeId }] : []),
+                  { targetUsers: user._id },
+                ],
+              },
+            ],
+          };
 
     const notifications = await Notification.find(query)
       .populate('bus', 'busNumber')
@@ -89,12 +102,12 @@ exports.markAllAsRead = async (req, res) => {
 };
 
 /**
- * Broadcast announcement (Admin only)
+ * Broadcast announcement (Admin scoped to college, Superadmin can select college or global)
  * POST /api/notifications/broadcast
  */
 exports.broadcastAnnouncement = async (req, res) => {
   try {
-    const { title, message, priority, targetRole, busId, routeId, channels } = req.body;
+    const { title, message, priority, targetRole, busId, routeId, channels, collegeId: bodyCollegeId } = req.body;
 
     if (!title || !message) {
       return res.status(400).json({
@@ -103,7 +116,10 @@ exports.broadcastAnnouncement = async (req, res) => {
       });
     }
 
+    const collegeId = resolveAdminCollegeScope(req, bodyCollegeId);
+
     const notif = await createAndSendNotification({
+      collegeId: collegeId || null,
       title,
       message,
       type: 'announcement',

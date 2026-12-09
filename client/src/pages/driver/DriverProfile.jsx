@@ -41,6 +41,9 @@ export default function DriverProfile() {
     try {
       const res = await authAPI.changePassword({ currentPassword, newPassword });
       if (res.data.success) {
+        if (res.data.token) {
+          localStorage.setItem('campusbus_token', res.data.token);
+        }
         setPassMsg('Password updated successfully!');
         setCurrentPassword('');
         setNewPassword('');

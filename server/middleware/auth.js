@@ -4,7 +4,7 @@ const User = require('../models/User');
 const JWT_SECRET = process.env.JWT_SECRET || 'campusbus_super_secure_jwt_secret_2026';
 
 /**
- * Protect routes: verify JWT in Authorization header
+ * Protect routes: verify JWT in Authorization header and session validity
  */
 const authenticate = async (req, res, next) => {
   try {
@@ -31,10 +31,32 @@ const authenticate = async (req, res, next) => {
       });
     }
 
+    // Invalidate sessions issued before password reset / change
+    if (
+      typeof decoded.tokenVersion === 'number' &&
+      typeof user.tokenVersion === 'number' &&
+      decoded.tokenVersion !== user.tokenVersion
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: 'Session has been invalidated due to a password change. Please log in again.',
+      });
+    }
+
+    if (user.role === 'driver' && user.approvalStatus && user.approvalStatus !== 'approved') {
+      return res.status(403).json({
+        success: false,
+        message:
+          user.approvalStatus === 'pending'
+            ? 'Your driver access request is awaiting administrator approval.'
+            : 'Your driver access request was rejected.',
+      });
+    }
+
     if (!user.isActive) {
       return res.status(403).json({
         success: false,
-        message: 'Account is deactivated. Please contact the administrator.',
+        message: 'Account is inactive or unverified. Please complete verification or contact your administrator.',
       });
     }
 
@@ -67,7 +89,7 @@ const authorize = (...roles) => {
       });
     }
 
-    // Superadmin has access to everything
+    // Superadmin has platform-wide access
     if (req.user.role === 'superadmin') {
       return next();
     }
@@ -83,8 +105,30 @@ const authorize = (...roles) => {
   };
 };
 
+/**
+ * Resolve college scope for administrative queries/writes.
+ * Regular college admins are strictly bound to their assigned collegeId.
+ * Superadmins can filter by collegeId or view across all colleges.
+ */
+const resolveAdminCollegeScope = (req, explicitCollegeId = null) => {
+  if (!req.user) return null;
+  if (req.user.role === 'superadmin') {
+    return explicitCollegeId || req.query.collegeId || req.body?.collegeId || null;
+  }
+  return req.user.collegeId ? String(req.user.collegeId) : null;
+};
+
+const assertCollegeAccess = (req, resourceCollegeId) => {
+  if (!req.user) return false;
+  if (req.user.role === 'superadmin') return true;
+  if (!req.user.collegeId || !resourceCollegeId) return false;
+  return String(req.user.collegeId) === String(resourceCollegeId);
+};
+
 module.exports = {
   authenticate,
   authorize,
+  resolveAdminCollegeScope,
+  assertCollegeAccess,
   JWT_SECRET,
 };

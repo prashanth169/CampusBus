@@ -1,16 +1,21 @@
 import React, { useState, useEffect } from 'react';
-import { notificationAPI, busAPI } from '../../services/api';
-import { Bell, Send, CheckCircle2, AlertTriangle, Mail, MessageSquare, Plus, Clock } from 'lucide-react';
+import { notificationAPI, busAPI, collegeAPI } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
+import SearchableSelect from '../../components/SearchableSelect';
+import { Bell, Send, CheckCircle2, Mail, MessageSquare } from 'lucide-react';
 
 export default function AdminNotifications() {
+  const { isSuperAdmin } = useAuth();
+  const [colleges, setColleges] = useState([]);
+  const [selectedCollegeId, setSelectedCollegeId] = useState('');
+
   const [notifications, setNotifications] = useState([]);
   const [buses, setBuses] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  // Form State
   const [title, setTitle] = useState('');
   const [message, setMessage] = useState('');
-  const [priority, setPriority] = useState('normal');
+  const [priority] = useState('normal');
   const [targetRole, setTargetRole] = useState('all');
   const [selectedBusId, setSelectedBusId] = useState('');
   const [channelInApp, setChannelInApp] = useState(true);
@@ -20,14 +25,24 @@ export default function AdminNotifications() {
   const [statusMsg, setStatusMsg] = useState('');
 
   useEffect(() => {
+    if (isSuperAdmin) {
+      collegeAPI.getAll().then((res) => {
+        if (res.data?.success) setColleges(res.data.colleges || []);
+      });
+    }
+  }, [isSuperAdmin]);
+
+  useEffect(() => {
     loadData();
-  }, []);
+  }, [selectedCollegeId]);
 
   const loadData = async () => {
+    setLoading(true);
     try {
-      const [nRes, bRes] = await Promise.all([notificationAPI.getNotifications(), busAPI.getAll()]);
-      if (nRes.data.success) setNotifications(nRes.data.notifications);
-      if (bRes.data.success) setBuses(bRes.data.buses);
+      const busParams = isSuperAdmin && selectedCollegeId ? { collegeId: selectedCollegeId } : {};
+      const [nRes, bRes] = await Promise.all([notificationAPI.getNotifications(), busAPI.getAll(busParams)]);
+      if (nRes.data.success) setNotifications(nRes.data.notifications || []);
+      if (bRes.data.success) setBuses(bRes.data.buses || []);
     } catch (e) {
       console.error(e);
     } finally {
@@ -42,6 +57,7 @@ export default function AdminNotifications() {
 
     try {
       const res = await notificationAPI.broadcast({
+        collegeId: isSuperAdmin && selectedCollegeId ? selectedCollegeId : undefined,
         title,
         message,
         priority,
@@ -80,7 +96,6 @@ export default function AdminNotifications() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        {/* Broadcast Form */}
         <div className="lg:col-span-2 bg-white p-6 rounded-2xl border border-campus-border shadow-soft h-fit">
           <h2 className="text-sm font-bold text-campus-navy mb-4 flex items-center gap-2">
             <Send className="w-4 h-4 text-campus-royal" />
@@ -95,6 +110,20 @@ export default function AdminNotifications() {
           )}
 
           <form onSubmit={handleBroadcast} className="space-y-4">
+            {isSuperAdmin && (
+              <div>
+                <label className="block text-xs font-semibold text-campus-dark mb-1">Target College</label>
+                <SearchableSelect
+                  options={colleges}
+                  value={selectedCollegeId}
+                  onChange={setSelectedCollegeId}
+                  allowClear
+                  clearLabel="All Colleges (Platform-Wide)"
+                  placeholder="All Colleges"
+                />
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-semibold text-campus-dark mb-1">Announcement Title</label>
               <input
@@ -102,7 +131,7 @@ export default function AdminNotifications() {
                 required
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. Schedule Update for Route 101"
+                placeholder="e.g. Schedule Update for Bus 14"
                 className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-campus-border"
               />
             </div>
@@ -150,7 +179,6 @@ export default function AdminNotifications() {
               </div>
             </div>
 
-            {/* Channels Checklist */}
             <div className="pt-2 border-t border-campus-border space-y-2 text-xs">
               <span className="font-semibold text-campus-muted block text-[11px] uppercase tracking-wider">
                 Delivery Channels
@@ -203,40 +231,43 @@ export default function AdminNotifications() {
           </form>
         </div>
 
-        {/* Broadcast History */}
         <div className="lg:col-span-3 bg-white p-6 rounded-2xl border border-campus-border shadow-soft flex flex-col">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-sm font-bold text-campus-navy">Sent Announcements Log</h2>
             <span className="text-xs font-semibold text-campus-muted">{notifications.length} Broadcasts</span>
           </div>
 
-          <div className="flex-1 overflow-y-auto space-y-3 max-h-[520px] pr-1">
-            {notifications.map((n) => (
-              <div key={n._id} className="p-4 rounded-xl border border-campus-border bg-slate-50/50 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-xs text-campus-dark">{n.title}</span>
-                  <span className="text-[10px] text-slate-400 font-mono">
-                    {new Date(n.createdAt).toLocaleString()}
-                  </span>
+          {loading ? (
+            <div className="py-8 text-center text-xs text-campus-muted">Loading announcements...</div>
+          ) : (
+            <div className="flex-1 overflow-y-auto space-y-3 max-h-[520px] pr-1">
+              {notifications.map((n) => (
+                <div key={n._id} className="p-4 rounded-xl border border-campus-border bg-slate-50/50 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-xs text-campus-dark">{n.title}</span>
+                    <span className="text-[10px] text-slate-400 font-mono">
+                      {new Date(n.createdAt).toLocaleString()}
+                    </span>
+                  </div>
+                  <p className="text-xs text-campus-muted leading-relaxed">{n.message}</p>
+                  <div className="flex items-center gap-3 pt-2 text-[10px] text-slate-500 font-medium border-t border-campus-border/60">
+                    <span>Target: {(n.targetRole || 'all').toUpperCase()}</span>
+                    {n.bus && <span>Bus: {n.bus.busNumber}</span>}
+                    <span className="text-campus-teal font-semibold">
+                      Channels:{' '}
+                      {[
+                        n.deliveryChannels?.inApp ? 'InApp' : null,
+                        n.deliveryChannels?.email ? 'Email' : null,
+                        n.deliveryChannels?.sms ? 'SMS' : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' + ')}
+                    </span>
+                  </div>
                 </div>
-                <p className="text-xs text-campus-muted leading-relaxed">{n.message}</p>
-                <div className="flex items-center gap-3 pt-2 text-[10px] text-slate-500 font-medium border-t border-campus-border/60">
-                  <span>Target: {n.targetRole.toUpperCase()}</span>
-                  {n.bus && <span>Bus: {n.bus.busNumber}</span>}
-                  <span className="text-campus-teal font-semibold">
-                    Channels:{' '}
-                    {[
-                      n.deliveryChannels?.inApp ? 'InApp' : null,
-                      n.deliveryChannels?.email ? 'Email' : null,
-                      n.deliveryChannels?.sms ? 'SMS' : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' + ')}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

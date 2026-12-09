@@ -241,7 +241,7 @@ export default function LiveLocationSharing() {
         <div>
           <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-50 text-campus-royal text-[11px] font-bold mb-1">
             <Radio className="w-3.5 h-3.5" />
-            Driver Real-Time GPS Broadcast (VCE Hyderabad)
+            Driver Real-Time GPS Broadcast ({data?.college?.collegeName || 'Campus Bus Mate'})
           </div>
           <h1 className="text-lg sm:text-xl font-bold text-campus-navy">
             {bus?.busNumber || 'No Bus Assigned'} • {route?.name || 'Assigned Route'}

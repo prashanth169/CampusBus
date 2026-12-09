@@ -1,14 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { analyticsAPI, authAPI } from '../../services/api';
-import { Settings, Database, Mail, MessageSquare, Map, CheckCircle2, AlertTriangle, Lock, Shield } from 'lucide-react';
+import { Settings, Database, Mail, MessageSquare, Map, CheckCircle2, AlertCircle, Lock, ShieldCheck } from 'lucide-react';
 
 export default function AdminSettings() {
   const [health, setHealth] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  // Password update
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [passMsg, setPassMsg] = useState('');
   const [passErr, setPassErr] = useState('');
 
@@ -34,12 +34,21 @@ export default function AdminSettings() {
     setPassMsg('');
     setPassErr('');
 
+    if (newPassword !== confirmPassword) {
+      setPassErr('New password and confirm password must match.');
+      return;
+    }
+
     try {
-      const res = await authAPI.changePassword({ currentPassword, newPassword });
+      const res = await authAPI.changePassword({ currentPassword, newPassword, confirmPassword });
       if (res.data.success) {
+        if (res.data.token) {
+          localStorage.setItem('campusbus_token', res.data.token);
+        }
         setPassMsg('Admin password updated successfully.');
         setCurrentPassword('');
         setNewPassword('');
+        setConfirmPassword('');
       }
     } catch (err) {
       setPassErr(err.response?.data?.message || 'Error updating password.');
@@ -62,13 +71,11 @@ export default function AdminSettings() {
           System Settings & External Integration Health
         </h1>
         <p className="text-xs text-campus-muted mt-0.5">
-          Live verification of database connectivity, messaging gateways, and map rendering engines.
+          Live verification of database connectivity, email/SMS OTP gateways, Google OAuth, and map engines.
         </p>
       </div>
 
-      {/* Integration Status Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        {/* Database */}
         <div className="bg-white p-5 rounded-2xl border border-campus-border shadow-soft">
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
@@ -76,16 +83,15 @@ export default function AdminSettings() {
               <span className="font-bold text-xs text-campus-navy">MongoDB Database</span>
             </div>
             <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-              Operational
+              {health?.database?.status || 'Operational'}
             </span>
           </div>
           <p className="text-xs text-campus-dark font-medium">{health?.database?.mode}</p>
           <p className="text-[11px] text-campus-muted mt-1">
-            Data layer is fully active and indexing models smoothly.
+            Multi-college relational schemas and indexes active.
           </p>
         </div>
 
-        {/* Email SMTP */}
         <div className="bg-white p-5 rounded-2xl border border-campus-border shadow-soft">
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
@@ -108,7 +114,6 @@ export default function AdminSettings() {
           </p>
         </div>
 
-        {/* MSG91 SMS */}
         <div className="bg-white p-5 rounded-2xl border border-campus-border shadow-soft">
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
@@ -131,25 +136,23 @@ export default function AdminSettings() {
           </p>
         </div>
 
-        {/* Google Maps / Leaflet */}
         <div className="bg-white p-5 rounded-2xl border border-campus-border shadow-soft">
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
-              <Map className="w-5 h-5 text-emerald-600" />
-              <span className="font-bold text-xs text-campus-navy">Map Render Engine</span>
+              <ShieldCheck className="w-5 h-5 text-emerald-600" />
+              <span className="font-bold text-xs text-campus-navy">Google OAuth & Maps</span>
             </div>
             <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-              Active & Live
+              {health?.googleOAuth?.configured ? 'OAuth Active' : 'OAuth Pending'}
             </span>
           </div>
           <p className="text-xs text-campus-dark font-medium">{health?.googleMaps?.provider}</p>
           <p className="text-[11px] text-campus-muted mt-1">
-            Zero external dependency crashes; fallback seamlessly active.
+            OAuth 2.0: {health?.googleOAuth?.status}
           </p>
         </div>
       </div>
 
-      {/* Admin Security Password */}
       <div className="bg-white p-6 rounded-2xl border border-campus-border shadow-soft">
         <h2 className="text-sm font-bold text-campus-navy mb-4 flex items-center gap-2">
           <Lock className="w-4 h-4 text-campus-royal" />
@@ -169,7 +172,7 @@ export default function AdminSettings() {
           </div>
         )}
 
-        <form onSubmit={handlePasswordChange} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <form onSubmit={handlePasswordChange} className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <label className="block text-xs font-semibold text-campus-dark mb-1">Current Password</label>
             <input
@@ -177,7 +180,7 @@ export default function AdminSettings() {
               required
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
-              placeholder="••••••••"
+              placeholder="Current password"
               className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none"
             />
           </div>
@@ -187,15 +190,28 @@ export default function AdminSettings() {
             <input
               type="password"
               required
-              minLength={6}
+              minLength={8}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="••••••••"
+              placeholder="Strong password"
               className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none"
             />
           </div>
 
-          <div className="sm:col-span-2">
+          <div>
+            <label className="block text-xs font-semibold text-campus-dark mb-1">Confirm New Password</label>
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              placeholder="Confirm new password"
+              className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none"
+            />
+          </div>
+
+          <div className="sm:col-span-3">
             <button
               type="submit"
               className="px-5 py-2.5 bg-campus-navy hover:bg-campus-royal text-white text-xs font-semibold rounded-xl transition"

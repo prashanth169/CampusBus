@@ -2,8 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import { AlertTriangle } from 'lucide-react';
 
-// Vasavi College of Engineering, Ibrahimbagh, Hyderabad
-const HYDERABAD_VCE_CENTER = [17.3806, 78.3826];
+const HYDERABAD_DEFAULT_CENTER = [17.385, 78.44];
 
 const createBusIcon = (heading = 0, busNumber = 'BUS', color = '#2563EB') => {
   return L.divIcon({
@@ -29,8 +28,7 @@ const createBusIcon = (heading = 0, busNumber = 'BUS', color = '#2563EB') => {
   });
 };
 
-const createStopIcon = (order = 1, state = 'upcoming') => {
-  // state: 'completed' | 'next' | 'highlight' | 'destination' | 'upcoming'
+const createStopIcon = (order = 1, state = 'upcoming', label = null) => {
   let bg = '#142D4E';
   let scale = 1;
   if (state === 'completed') bg = '#94A3B8';
@@ -49,8 +47,8 @@ const createStopIcon = (order = 1, state = 'upcoming') => {
     className: 'custom-stop-marker',
     html: `
       <div style="position: relative; transform: translate(-50%, -50%) scale(${scale}); display: flex; flex-direction: column; align-items: center;">
-        <div style="width: 30px; height: 30px; background: ${bg}; border: 2.5px solid #FFFFFF; border-radius: 9999px; display: flex; align-items: center; justify-content: center; color: #FFFFFF; font-size: 11px; font-weight: 700; box-shadow: 0 2px 6px rgba(0,0,0,0.25);">
-          ${state === 'destination' ? 'VCE' : order}
+        <div style="min-width: 30px; height: 30px; padding: 0 6px; background: ${bg}; border: 2.5px solid #FFFFFF; border-radius: 9999px; display: flex; align-items: center; justify-content: center; color: #FFFFFF; font-size: 11px; font-weight: 700; box-shadow: 0 2px 6px rgba(0,0,0,0.25);">
+          ${label || order}
         </div>
       </div>
     `,
@@ -61,8 +59,8 @@ const createStopIcon = (order = 1, state = 'upcoming') => {
 
 export default function UniversalMap({
   busLocation = null,
-  buses = [], // Optional array of buses for multi-bus Fleet Monitor
-  routes = [], // Optional array of routes for multi-route Fleet Monitor
+  buses = [],
+  routes = [],
   stops = [],
   roadGeometry = [],
   routeColor = '#2563EB',
@@ -71,7 +69,7 @@ export default function UniversalMap({
   busNumber = 'BUS',
   nextStopName = '',
   highlightStopName = '',
-  currentStopOrder = 0, // Stops with order < currentStopOrder are marked completed during active trip
+  currentStopOrder = 0,
   height = '450px',
   className = '',
   fitOnLoad = true,
@@ -97,12 +95,12 @@ export default function UniversalMap({
         busLocation?.latitude ||
         stops[0]?.latitude ||
         stops[0]?.stop?.latitude ||
-        HYDERABAD_VCE_CENTER[0];
+        HYDERABAD_DEFAULT_CENTER[0];
       const initialLng =
         busLocation?.longitude ||
         stops[0]?.longitude ||
         stops[0]?.stop?.longitude ||
-        HYDERABAD_VCE_CENTER[1];
+        HYDERABAD_DEFAULT_CENTER[1];
 
       const map = L.map(mapContainerRef.current, {
         center: [initialLat, initialLng],
@@ -114,7 +112,7 @@ export default function UniversalMap({
       });
 
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '&copy; OpenStreetMap contributors | Vasavi College of Engineering, Hyderabad',
+        attribution: '&copy; OpenStreetMap contributors | Campus Bus Mate',
         maxZoom: 19,
       }).addTo(map);
 
@@ -123,7 +121,6 @@ export default function UniversalMap({
 
     const map = mapInstanceRef.current;
 
-    // Clear previous dynamic layers
     layersRef.current.forEach((layer) => {
       try {
         layer.remove();
@@ -133,7 +130,7 @@ export default function UniversalMap({
 
     const boundsPoints = [];
 
-    // 1. Render Multi-Route Mode (if `routes` prop provided)
+    // 1. Multi-Route Mode
     if (routes && routes.length > 0) {
       routes.forEach((r) => {
         if (r.roadGeometry && r.roadGeometry.length >= 2 && r.routingStatus !== 'error') {
@@ -145,6 +142,7 @@ export default function UniversalMap({
             .bindPopup(
               `<div style="font-family: Inter, sans-serif; padding: 4px;">
                 <div style="font-weight:700; color:#142D4E; font-size:13px;">${r.name}</div>
+                ${r.collegeId?.collegeName ? `<div style="font-size:10px; color:#2563EB; font-weight:600;">${r.collegeId.collegeName}</div>` : ''}
                 <div style="font-size:11px; color:#64748B; margin-top:2px;">Morning: ${r.morningPickupTime || '8:00 AM'} • Evening: ${r.eveningDepartureTime || '4:35 PM'}</div>
                 <div style="font-size:11px; color:#0D9488; margin-top:2px;">${r.distanceKm} km road route</div>
               </div>`
@@ -153,25 +151,14 @@ export default function UniversalMap({
           layersRef.current.push(poly);
           r.roadGeometry.forEach((pt) => boundsPoints.push(pt));
         }
-      });
 
-      // Always add VCE Campus Destination Pin in multi-route mode
-      const vceMarker = L.marker(HYDERABAD_VCE_CENTER, {
-        icon: createStopIcon('VCE', 'destination'),
-        zIndexOffset: 900,
-      })
-        .bindPopup(
-          `<div style="font-family: Inter, sans-serif; padding: 4px;">
-            <div style="font-weight:700; color:#DC2626; font-size:13px;">Vasavi College of Engineering (VCE)</div>
-            <div style="font-size:11px; color:#64748B;">Ibrahimbagh, Hyderabad</div>
-          </div>`
-        )
-        .addTo(map);
-      layersRef.current.push(vceMarker);
-      boundsPoints.push(HYDERABAD_VCE_CENTER);
+        if (r.endPoint?.latitude && r.endPoint?.longitude) {
+          boundsPoints.push([r.endPoint.latitude, r.endPoint.longitude]);
+        }
+      });
     }
 
-    // 2. Render Single-Route Road Polyline (NEVER draw straight lines between stops)
+    // 2. Single-Route Road Polyline
     if (routes.length === 0 && roadGeometry && roadGeometry.length >= 2 && routingStatus !== 'error') {
       const roadPoly = L.polyline(roadGeometry, {
         color: routeColor || '#2563EB',
@@ -183,7 +170,7 @@ export default function UniversalMap({
       roadGeometry.forEach((pt) => boundsPoints.push(pt));
     }
 
-    // 3. Render Stops Markers in Sequence
+    // 3. Stops Markers in Sequence
     if (stops && stops.length > 0) {
       stops.forEach((s, idx) => {
         const stopObj = s.stop || s;
@@ -196,20 +183,25 @@ export default function UniversalMap({
           boundsPoints.push([lat, lng]);
 
           let state = 'upcoming';
-          if (name.toUpperCase() === 'VCE') state = 'destination';
-          else if (highlightStopName && name.toLowerCase().includes(highlightStopName.toLowerCase())) state = 'highlight';
-          else if (nextStopName && name === nextStopName) state = 'next';
-          else if (currentStopOrder > 0 && order < currentStopOrder) state = 'completed';
+          if (idx === stops.length - 1 && (name.toUpperCase() === 'VCE' || name.toUpperCase() === 'CBIT')) {
+            state = 'destination';
+          } else if (highlightStopName && name.toLowerCase().includes(highlightStopName.toLowerCase())) {
+            state = 'highlight';
+          } else if (nextStopName && name === nextStopName) {
+            state = 'next';
+          } else if (currentStopOrder > 0 && order < currentStopOrder) {
+            state = 'completed';
+          }
 
           const marker = L.marker([lat, lng], {
-            icon: createStopIcon(order, state),
+            icon: createStopIcon(order, state, state === 'destination' ? name.toUpperCase() : null),
             zIndexOffset: state === 'highlight' || state === 'next' ? 600 : 100,
           })
             .addTo(map)
             .bindPopup(`
               <div style="font-family: Inter, sans-serif; padding: 4px; min-width: 150px;">
                 <div style="font-weight: 700; color: #142D4E; font-size: 13px;">Stop ${order}: ${name}</div>
-                ${stopObj.area ? `<div style="font-size: 11px; color: #64748B; margin-top: 2px;">${stopObj.area}, Hyderabad</div>` : ''}
+                ${stopObj.area ? `<div style="font-size: 11px; color: #64748B; margin-top: 2px;">${stopObj.area}</div>` : ''}
                 ${state === 'next' ? '<div style="display:inline-block; margin-top:4px; background:#CCFBF1; color:#0F766E; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px;">Next Upcoming Stop</div>' : ''}
                 ${state === 'completed' ? '<div style="display:inline-block; margin-top:4px; background:#F1F5F9; color:#475569; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px;">Completed</div>' : ''}
               </div>
@@ -219,7 +211,7 @@ export default function UniversalMap({
       });
     }
 
-    // 4. Render Multi-Bus Markers (only real GPS locations!)
+    // 4. Multi-Bus Markers
     if (buses && buses.length > 0) {
       buses.forEach((b) => {
         const loc = b.currentLocation;
@@ -243,7 +235,7 @@ export default function UniversalMap({
       });
     }
 
-    // 5. Render Single Live Tracked Bus Marker (only real GPS location!)
+    // 5. Single Live Tracked Bus Marker
     if (
       busLocation &&
       typeof busLocation.latitude === 'number' &&
@@ -268,14 +260,12 @@ export default function UniversalMap({
       layersRef.current.push(singleBusMarker);
     }
 
-    // Fit bounds safely
     if (fitOnLoad && boundsPoints.length > 0) {
       try {
         map.fitBounds(L.latLngBounds(boundsPoints), { padding: [36, 36], maxZoom: 15 });
       } catch (e) {}
     }
 
-    // Handle responsive resize
     setTimeout(() => {
       map.invalidateSize();
     }, 150);
@@ -300,7 +290,6 @@ export default function UniversalMap({
     <div className={`relative w-full rounded-xl overflow-hidden border border-campus-border shadow-soft bg-white ${className}`}>
       <div ref={mapContainerRef} style={{ height }} className="w-full min-h-[280px]" />
 
-      {/* Road Routing Error Banner (instead of drawing straight lines) */}
       {(hasSingleRouteError || failedMultiRoutes.length > 0) && (
         <div className="absolute bottom-3 left-3 right-3 z-[400] bg-rose-50/95 backdrop-blur border border-rose-300 text-rose-800 px-3.5 py-2.5 rounded-xl shadow-card flex items-center gap-2 text-xs font-medium">
           <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
@@ -312,10 +301,9 @@ export default function UniversalMap({
         </div>
       )}
 
-      {/* Map Badge */}
       <div className="hidden sm:flex absolute top-3 right-3 z-[400] bg-white/95 backdrop-blur px-3 py-1.5 rounded-lg border border-campus-border shadow-card items-center gap-2 text-[11px] font-semibold text-campus-navy">
         <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-        <span>Hyderabad Road Network</span>
+        <span>Road Network</span>
       </div>
     </div>
   );

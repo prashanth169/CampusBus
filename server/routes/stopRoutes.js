@@ -4,6 +4,7 @@ const stopController = require('../controllers/stopController');
 const { authenticate, authorize } = require('../middleware/auth');
 
 router.get('/geocode', authenticate, stopController.geocodeLocation);
+router.get('/reverse-geocode', authenticate, stopController.reverseGeocode);
 router.get('/', authenticate, stopController.getAllStops);
 
 // Admin-only operations

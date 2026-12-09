@@ -1,10 +1,13 @@
 const Stop = require('../models/Stop');
 const Student = require('../models/Student');
 const Route = require('../models/Route');
-const { geocodeHyderabadPlace, calculateRoadRoute } = require('../services/routingService');
+const RouteStop = require('../models/RouteStop');
+const { geocodeHyderabadPlace, reverseGeocodeCoordinates, calculateRoadRoute } = require('../services/routingService');
+const { calculateDistanceMeters } = require('../services/geoService');
+const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 /**
- * Search Hyderabad locations via local stops + Nominatim (bounded to Hyderabad)
+ * Search locations via local shared stops + Google Places / Nominatim
  * GET /api/stops/geocode?q=...
  */
 exports.geocodeLocation = async (req, res) => {
@@ -14,34 +17,40 @@ exports.geocodeLocation = async (req, res) => {
       return res.status(200).json({ success: true, suggestions: [] });
     }
 
-    // 1. Check matching existing Hyderabad stops first
     const existingStops = await Stop.find({
+      isActive: { $ne: false },
       $or: [
         { name: { $regex: q, $options: 'i' } },
         { area: { $regex: q, $options: 'i' } },
         { address: { $regex: q, $options: 'i' } },
       ],
     })
-      .limit(4)
+      .limit(5)
       .lean();
 
     const localSuggestions = existingStops.map((s) => ({
       placeId: `stop_${s._id}`,
+      stopId: s._id,
       name: s.name,
       area: s.area || 'Hyderabad',
-      displayName: `${s.name}, ${s.area || 'Hyderabad'}, Telangana (Saved Stop)`,
+      displayName: `${s.name}, ${s.area || 'Hyderabad'} (Shared Predefined Stop)`,
+      address: s.address || `${s.name}, ${s.area || 'Hyderabad'}`,
       latitude: s.latitude,
       longitude: s.longitude,
       isSavedStop: true,
     }));
 
-    // 2. Query Nominatim restricted to Hyderabad
     const remoteSuggestions = await geocodeHyderabadPlace(q);
 
-    // Combine & deduplicate by rough location/name
     const combined = [...localSuggestions];
     for (const r of remoteSuggestions) {
-      if (!combined.some((c) => c.name.toLowerCase() === r.name.toLowerCase() && Math.abs(c.latitude - r.latitude) < 0.002)) {
+      if (
+        !combined.some(
+          (c) =>
+            c.name.toLowerCase() === r.name.toLowerCase() &&
+            Math.abs(c.latitude - r.latitude) < 0.002
+        )
+      ) {
         combined.push(r);
       }
     }
@@ -56,12 +65,54 @@ exports.geocodeLocation = async (req, res) => {
 };
 
 /**
- * Get all stops
+ * Reverse geocode coordinates to address & area
+ * GET /api/stops/reverse-geocode?lat=...&lng=...
+ */
+exports.reverseGeocode = async (req, res) => {
+  try {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      return res.status(400).json({ success: false, message: 'Valid lat and lng are required.' });
+    }
+    const result = await reverseGeocodeCoordinates(lat, lng);
+    return res.status(200).json({
+      success: true,
+      result,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Get all shared & college stops
  * GET /api/stops
  */
 exports.getAllStops = async (req, res) => {
   try {
-    const stops = await Stop.find().sort({ name: 1 });
+    const { search, collegeId } = req.query;
+    const query = { isActive: { $ne: false } };
+
+    if (collegeId) {
+      query.createdByCollege = collegeId;
+    }
+
+    let stops = await Stop.find(query)
+      .populate('createdByCollege', 'collegeName code')
+      .sort({ name: 1 })
+      .lean();
+
+    if (search && search.trim()) {
+      const q = search.trim().toLowerCase();
+      stops = stops.filter(
+        (s) =>
+          s.name?.toLowerCase().includes(q) ||
+          s.area?.toLowerCase().includes(q) ||
+          s.address?.toLowerCase().includes(q)
+      );
+    }
+
     return res.status(200).json({
       success: true,
       count: stops.length,
@@ -73,35 +124,70 @@ exports.getAllStops = async (req, res) => {
 };
 
 /**
- * Create a new stop
+ * Create a new stop (prevents unnecessary duplication across colleges)
  * POST /api/stops
  */
 exports.createStop = async (req, res) => {
   try {
-    const { name, latitude, longitude, address, landmark, area } = req.body;
+    const { name, latitude, longitude, address, landmark, area, collegeId: bodyCollegeId, verificationStatus } =
+      req.body;
 
     if (!name || latitude === undefined || longitude === undefined) {
       return res.status(400).json({
         success: false,
-        message: 'Stop name and map location are required.',
+        message: 'Stop name and map location coordinates are required.',
       });
     }
 
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      return res.status(400).json({ success: false, message: 'Valid latitude and longitude are required.' });
+    }
+
+    const trimmedName = name.trim();
+
+    // Prevent unnecessary duplication: check if an existing shared stop with matching name exists within 150m
+    const candidates = await Stop.find({
+      name: { $regex: `^${trimmedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
+      isActive: { $ne: false },
+    }).populate('createdByCollege', 'collegeName code');
+
+    for (const existing of candidates) {
+      const dist = calculateDistanceMeters(lat, lng, existing.latitude, existing.longitude);
+      if (dist <= 150) {
+        return res.status(200).json({
+          success: true,
+          reusedExisting: true,
+          message: `Reusing existing shared stop "${existing.name}" (${dist}m away) to avoid duplicate records.`,
+          stop: existing,
+        });
+      }
+    }
+
+    const ownerCollegeId = resolveAdminCollegeScope(req, bodyCollegeId);
+
     const stop = new Stop({
-      name: name.trim(),
-      area: (area || name).trim(),
+      name: trimmedName,
+      area: (area || trimmedName).trim(),
       city: 'Hyderabad, Telangana',
-      latitude: Number(latitude),
-      longitude: Number(longitude),
-      address: address || `${name.trim()}, Hyderabad, Telangana`,
+      latitude: lat,
+      longitude: lng,
+      address: (address || `${trimmedName}, Hyderabad, Telangana`).trim(),
       landmark: landmark || '',
+      createdByCollege: ownerCollegeId || null,
+      createdByUser: req.user?._id || null,
+      isShared: true,
+      verificationStatus: verificationStatus || 'needs_manual_verification',
     });
 
     await stop.save();
+    await stop.populate('createdByCollege', 'collegeName code');
 
     return res.status(201).json({
       success: true,
-      message: 'Stop saved successfully.',
+      reusedExisting: false,
+      message: 'Stop saved successfully and available for reuse.',
       stop,
     });
   } catch (error) {
@@ -110,16 +196,28 @@ exports.createStop = async (req, res) => {
 };
 
 /**
- * Update stop and automatically recalculate road routes containing this stop
+ * Update stop (only owning college admin or superadmin can edit; preserves shared integrity)
  * PUT /api/stops/:id
  */
 exports.updateStop = async (req, res) => {
   try {
-    const { name, latitude, longitude, address, landmark, area, isActive } = req.body;
+    const { name, latitude, longitude, address, landmark, area, isActive, verificationStatus } = req.body;
     const stop = await Stop.findById(req.params.id);
 
     if (!stop) {
       return res.status(404).json({ success: false, message: 'Stop not found.' });
+    }
+
+    if (
+      req.user.role === 'admin' &&
+      stop.createdByCollege &&
+      !assertCollegeAccess(req, stop.createdByCollege)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message:
+          'This predefined stop belongs to another college and cannot be modified. You can reuse it in your routes or create a new stop.',
+      });
     }
 
     const coordsChanged =
@@ -130,13 +228,13 @@ exports.updateStop = async (req, res) => {
     if (area !== undefined) stop.area = area.trim();
     if (latitude !== undefined) stop.latitude = Number(latitude);
     if (longitude !== undefined) stop.longitude = Number(longitude);
-    if (address !== undefined) stop.address = address;
+    if (address !== undefined) stop.address = address.trim();
     if (landmark !== undefined) stop.landmark = landmark;
     if (isActive !== undefined) stop.isActive = isActive;
+    if (verificationStatus) stop.verificationStatus = verificationStatus;
 
     await stop.save();
 
-    // If coordinates changed, automatically recalculate affected road routes
     const affectedRoutes = [];
     if (coordsChanged) {
       const routes = await Route.find({ 'stops.stop': stop._id }).populate('stops.stop');
@@ -172,7 +270,7 @@ exports.updateStop = async (req, res) => {
       success: true,
       message:
         affectedRoutes.length > 0
-          ? `Stop updated and ${affectedRoutes.length} route(s) recalculated along Hyderabad roads.`
+          ? `Stop updated and ${affectedRoutes.length} route(s) recalculated along road network.`
           : 'Stop updated successfully.',
       stop,
       recalculatedRoutes: affectedRoutes,
@@ -183,7 +281,7 @@ exports.updateStop = async (req, res) => {
 };
 
 /**
- * Delete stop
+ * Delete stop (blocked if used by other colleges' routes or created by another college)
  * DELETE /api/stops/:id
  */
 exports.deleteStop = async (req, res) => {
@@ -193,15 +291,38 @@ exports.deleteStop = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Stop not found.' });
     }
 
-    // Unlink stop from students
+    if (
+      req.user.role === 'admin' &&
+      stop.createdByCollege &&
+      !assertCollegeAccess(req, stop.createdByCollege)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: This predefined stop belongs to another college and cannot be deleted.',
+      });
+    }
+
+    // Prevent deleting a stop still referenced by other colleges' routes
+    if (req.user.role === 'admin') {
+      const otherCollegeRoutes = await Route.countDocuments({
+        'stops.stop': stop._id,
+        collegeId: { $ne: req.user.collegeId },
+      });
+      if (otherCollegeRoutes > 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Cannot delete this shared stop because it is actively used in another college route.',
+        });
+      }
+    }
+
     await Student.updateMany({ assignedStop: stop._id }, { assignedStop: null });
-    // Remove stop from routes
     const affectedRoutes = await Route.find({ 'stops.stop': stop._id });
     await Route.updateMany({}, { $pull: { stops: { stop: stop._id } } });
+    await RouteStop.deleteMany({ stop: stop._id });
 
     await Stop.findByIdAndDelete(req.params.id);
 
-    // Recalculate affected routes
     for (const r of affectedRoutes) {
       const freshRoute = await Route.findById(r._id).populate('stops.stop');
       if (freshRoute) {

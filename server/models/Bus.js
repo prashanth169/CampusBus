@@ -2,20 +2,24 @@ const mongoose = require('mongoose');
 
 const busSchema = new mongoose.Schema(
   {
+    collegeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'College',
+      default: null,
+      index: true,
+    },
     busNumber: {
       type: String,
       required: [true, 'Bus number is required'],
-      unique: true,
       trim: true,
       uppercase: true,
       index: true,
     },
     registrationNumber: {
       type: String,
-      required: [true, 'Registration number is required'],
-      unique: true,
       trim: true,
       uppercase: true,
+      default: '',
     },
     capacity: {
       type: Number,
@@ -66,5 +70,7 @@ const busSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+busSchema.index({ collegeId: 1, busNumber: 1 }, { unique: true });
 
 module.exports = mongoose.model('Bus', busSchema);

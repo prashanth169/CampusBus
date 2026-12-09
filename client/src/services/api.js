@@ -18,15 +18,31 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
+const PUBLIC_AUTH_PATHS = [
+  '/auth/login',
+  '/auth/register',
+  '/auth/verify-otp',
+  '/auth/resend-otp',
+  '/auth/google',
+  '/auth/forgot-password',
+  '/auth/verify-reset-otp',
+  '/auth/reset-password',
+  '/auth/config',
+  '/drivers/register',
+];
+
 api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (error.response && error.response.status === 401) {
-      const isLoginRequest = error.config.url.includes('/auth/login');
-      if (!isLoginRequest) {
+      const url = error.config?.url || '';
+      const isPublicAuthRequest = PUBLIC_AUTH_PATHS.some((p) => url.includes(p));
+      if (!isPublicAuthRequest) {
         localStorage.removeItem('campusbus_token');
         localStorage.removeItem('campusbus_user');
-        window.location.href = '/login';
+        if (!window.location.pathname.startsWith('/login')) {
+          window.location.href = '/login';
+        }
       }
     }
     return Promise.reject(error);
@@ -34,11 +50,25 @@ api.interceptors.response.use(
 );
 
 export const authAPI = {
+  getConfig: () => api.get('/auth/config'),
+  registerStudent: (data) => api.post('/auth/register/student', data),
+  verifyOtp: (data) => api.post('/auth/verify-otp', data),
+  resendOtp: (data) => api.post('/auth/resend-otp', data),
   login: (data) => api.post('/auth/login', data),
+  googleAuth: (data) => api.post('/auth/google', data),
+  logout: () => api.post('/auth/logout'),
   getMe: () => api.get('/auth/me'),
   changePassword: (data) => api.post('/auth/change-password', data),
   forgotPassword: (data) => api.post('/auth/forgot-password', data),
+  verifyResetOtp: (data) => api.post('/auth/verify-reset-otp', data),
   resetPassword: (data) => api.post('/auth/reset-password', data),
+};
+
+export const collegeAPI = {
+  getAll: (params) => api.get('/colleges', { params }),
+  getById: (id) => api.get(`/colleges/${id}`),
+  create: (data) => api.post('/colleges', data),
+  update: (id, data) => api.put(`/colleges/${id}`, data),
 };
 
 export const busAPI = {
@@ -62,7 +92,8 @@ export const routeAPI = {
 
 export const stopAPI = {
   geocode: (q) => api.get('/stops/geocode', { params: { q } }),
-  getAll: () => api.get('/stops'),
+  reverseGeocode: (lat, lng) => api.get('/stops/reverse-geocode', { params: { lat, lng } }),
+  getAll: (params) => api.get('/stops', { params }),
   create: (data) => api.post('/stops', data),
   update: (id, data) => api.put(`/stops/${id}`, data),
   delete: (id) => api.delete(`/stops/${id}`),
@@ -78,6 +109,10 @@ export const studentAPI = {
 };
 
 export const driverAPI = {
+  register: (data) => api.post('/drivers/register', data),
+  getRequests: (params) => api.get('/drivers/requests', { params }),
+  approveRequest: (id, data) => api.post(`/drivers/requests/${id}/approve`, data),
+  rejectRequest: (id, data) => api.post(`/drivers/requests/${id}/reject`, data),
   getMyDashboard: () => api.get('/drivers/me/dashboard'),
   getAll: (params) => api.get('/drivers', { params }),
   getById: (id) => api.get(`/drivers/${id}`),
@@ -92,7 +127,7 @@ export const tripAPI = {
   reportDelay: (id, data) => api.post(`/trips/${id}/delay`, data),
   reportEmergency: (id, data) => api.post(`/trips/${id}/emergency`, data),
   complete: (id) => api.post(`/trips/${id}/complete`),
-  getActive: () => api.get('/trips/active'),
+  getActive: (params) => api.get('/trips/active', { params }),
   getHistory: (params) => api.get('/trips/history', { params }),
   getById: (id) => api.get(`/trips/${id}`),
 };
@@ -111,7 +146,7 @@ export const notificationAPI = {
 };
 
 export const analyticsAPI = {
-  getDashboardStats: () => api.get('/analytics/dashboard'),
+  getDashboardStats: (params) => api.get('/analytics/dashboard', { params }),
   getSystemHealth: () => api.get('/analytics/system-health'),
 };
 

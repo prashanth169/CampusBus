@@ -1,29 +1,32 @@
 const Student = require('../models/Student');
 const User = require('../models/User');
-const Bus = require('../models/Bus');
+const College = require('../models/College');
 const Trip = require('../models/Trip');
+const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 /**
- * Get all students
+ * Get all students (scoped by college for admins)
  * GET /api/students
  */
 exports.getAllStudents = async (req, res) => {
   try {
-    const { search, busId, department, year } = req.query;
+    const { search, busId, department, year, collegeId: qCollegeId } = req.query;
+    const scopeCollegeId = resolveAdminCollegeScope(req, qCollegeId);
     const query = {};
 
-    if (busId) {
-      query.assignedBus = busId;
-    }
-    if (department) {
-      query.department = department;
-    }
-    if (year) {
-      query.year = year;
+    if (scopeCollegeId) {
+      query.collegeId = scopeCollegeId;
+    } else if (req.user.role === 'admin') {
+      return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
     }
 
+    if (busId) query.assignedBus = busId;
+    if (department) query.department = department;
+    if (year) query.year = year;
+
     let students = await Student.find(query)
-      .populate('user', 'fullName email mobileNumber isActive avatar')
+      .populate('user', 'fullName email mobileNumber isActive avatar emailVerified collegeId collegeName')
+      .populate('collegeId', 'collegeName code')
       .populate('assignedBus', 'busNumber registrationNumber status')
       .populate('assignedRoute', 'name code')
       .populate('assignedStop', 'name address')
@@ -33,9 +36,9 @@ exports.getAllStudents = async (req, res) => {
       const s = search.toLowerCase();
       students = students.filter(
         (st) =>
-          st.rollNumber.toLowerCase().includes(s) ||
-          st.user?.fullName.toLowerCase().includes(s) ||
-          st.user?.email.toLowerCase().includes(s) ||
+          st.rollNumber?.toLowerCase().includes(s) ||
+          st.user?.fullName?.toLowerCase().includes(s) ||
+          st.user?.email?.toLowerCase().includes(s) ||
           st.user?.mobileNumber?.includes(s)
       );
     }
@@ -57,13 +60,18 @@ exports.getAllStudents = async (req, res) => {
 exports.getStudentById = async (req, res) => {
   try {
     const student = await Student.findById(req.params.id)
-      .populate('user', 'fullName email mobileNumber isActive avatar collegeName')
+      .populate('user', 'fullName email mobileNumber isActive avatar collegeName collegeId')
+      .populate('collegeId', 'collegeName code')
       .populate('assignedBus')
       .populate('assignedRoute')
       .populate('assignedStop');
 
     if (!student) {
       return res.status(404).json({ success: false, message: 'Student not found.' });
+    }
+
+    if (req.user.role === 'admin' && !assertCollegeAccess(req, student.collegeId?._id || student.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Student belongs to another college.' });
     }
 
     return res.status(200).json({
@@ -76,7 +84,7 @@ exports.getStudentById = async (req, res) => {
 };
 
 /**
- * Create student (User + Student)
+ * Create student (Admin / Superadmin)
  * POST /api/students
  */
 exports.createStudent = async (req, res) => {
@@ -95,13 +103,24 @@ exports.createStudent = async (req, res) => {
       guardianName,
       guardianPhone,
       emergencyContact,
+      collegeId: bodyCollegeId,
     } = req.body;
+
+    const targetCollegeId = resolveAdminCollegeScope(req, bodyCollegeId);
+    if (!targetCollegeId) {
+      return res.status(400).json({ success: false, message: 'College selection is required.' });
+    }
 
     if (!fullName || !email || !rollNumber) {
       return res.status(400).json({
         success: false,
         message: 'Full name, email, and roll number are required.',
       });
+    }
+
+    const college = await College.findById(targetCollegeId);
+    if (!college) {
+      return res.status(400).json({ success: false, message: 'Invalid college selected.' });
     }
 
     const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
@@ -120,20 +139,25 @@ exports.createStudent = async (req, res) => {
       });
     }
 
-    // Default password if not provided
     const userPassword = password || 'CampusBus@123';
 
     const user = new User({
       fullName: fullName.trim(),
       email: email.toLowerCase().trim(),
       password: userPassword,
-      mobileNumber: mobileNumber || '',
+      mobileNumber: mobileNumber || undefined,
       role: 'student',
+      collegeId: college._id,
+      collegeName: college.collegeName,
+      emailVerified: true,
+      approvalStatus: 'approved',
+      isActive: true,
     });
     await user.save();
 
     const student = new Student({
       user: user._id,
+      collegeId: college._id,
       rollNumber: rollNumber.toUpperCase().trim(),
       department: department || 'Engineering',
       year: year || '1st Year',
@@ -148,6 +172,7 @@ exports.createStudent = async (req, res) => {
 
     const populatedStudent = await Student.findById(student._id)
       .populate('user', 'fullName email mobileNumber')
+      .populate('collegeId', 'collegeName code')
       .populate('assignedBus', 'busNumber')
       .populate('assignedStop', 'name');
 
@@ -172,6 +197,10 @@ exports.updateStudent = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Student not found.' });
     }
 
+    if (!assertCollegeAccess(req, student.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Student belongs to another college.' });
+    }
+
     const {
       fullName,
       email,
@@ -189,19 +218,17 @@ exports.updateStudent = async (req, res) => {
       isActive,
     } = req.body;
 
-    // Update User
     if (fullName || email || mobileNumber !== undefined || isActive !== undefined) {
       const user = await User.findById(student.user);
       if (user) {
         if (fullName) user.fullName = fullName.trim();
         if (email) user.email = email.toLowerCase().trim();
-        if (mobileNumber !== undefined) user.mobileNumber = mobileNumber;
+        if (mobileNumber !== undefined) user.mobileNumber = mobileNumber || undefined;
         if (isActive !== undefined) user.isActive = isActive;
         await user.save();
       }
     }
 
-    // Update Student
     if (rollNumber) student.rollNumber = rollNumber.toUpperCase().trim();
     if (department) student.department = department;
     if (year) student.year = year;
@@ -217,6 +244,7 @@ exports.updateStudent = async (req, res) => {
 
     const updated = await Student.findById(student._id)
       .populate('user', 'fullName email mobileNumber isActive')
+      .populate('collegeId', 'collegeName code')
       .populate('assignedBus', 'busNumber registrationNumber')
       .populate('assignedRoute', 'name code')
       .populate('assignedStop', 'name address');
@@ -242,6 +270,10 @@ exports.deleteStudent = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Student not found.' });
     }
 
+    if (!assertCollegeAccess(req, student.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Student belongs to another college.' });
+    }
+
     await User.findByIdAndDelete(student.user);
     await Student.findByIdAndDelete(req.params.id);
 
@@ -260,12 +292,13 @@ exports.deleteStudent = async (req, res) => {
  */
 exports.getMyStudentDashboard = async (req, res) => {
   try {
-    const student = await Student.findOne({ user: req.user._id })
+    let student = await Student.findOne({ user: req.user._id })
+      .populate('collegeId', 'collegeName code location address')
       .populate({
         path: 'assignedBus',
         populate: {
           path: 'assignedDriver',
-          populate: { path: 'user', select: 'fullName mobileNumber avatar' },
+          populate: { path: 'user', select: 'fullName avatar' },
         },
       })
       .populate({
@@ -273,6 +306,15 @@ exports.getMyStudentDashboard = async (req, res) => {
         populate: { path: 'stops.stop' },
       })
       .populate('assignedStop');
+
+    // Auto-create Student profile if a legacy student user doesn't have a Student document yet
+    if (!student && req.user.role === 'student') {
+      student = await Student.create({
+        user: req.user._id,
+        collegeId: req.user.collegeId || null,
+      });
+      student = await Student.findById(student._id).populate('collegeId', 'collegeName code location address');
+    }
 
     if (!student) {
       return res.status(404).json({
@@ -293,7 +335,7 @@ exports.getMyStudentDashboard = async (req, res) => {
       })
         .populate({
           path: 'driver',
-          populate: { path: 'user', select: 'fullName mobileNumber' },
+          populate: { path: 'user', select: 'fullName' },
         })
         .populate({
           path: 'route',
@@ -304,6 +346,7 @@ exports.getMyStudentDashboard = async (req, res) => {
     return res.status(200).json({
       success: true,
       student,
+      college: student.collegeId,
       bus: student.assignedBus,
       route: student.assignedRoute,
       assignedStop: student.assignedStop,

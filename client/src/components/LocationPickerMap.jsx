@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
-import { stopAPI } from '../services/api';
+import { stopAPI, authAPI } from '../services/api';
+import useClickOutside from '../hooks/useClickOutside';
 import { Search, MapPin, Check, Loader2, Navigation } from 'lucide-react';
 
-// Default Hyderabad center (Vasavi College / Mehdipatnam corridor)
 const HYDERABAD_CENTER = [17.385, 78.44];
 
 const createDraggablePinIcon = () =>
@@ -20,9 +20,27 @@ const createDraggablePinIcon = () =>
     iconAnchor: [0, 0],
   });
 
+let googleMapsScriptPromise = null;
+function loadGoogleMapsScript(apiKey) {
+  if (window.google?.maps?.places) return Promise.resolve();
+  if (googleMapsScriptPromise) return googleMapsScriptPromise;
+
+  googleMapsScriptPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&libraries=places`;
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('Failed to load Google Maps API'));
+    document.head.appendChild(script);
+  });
+  return googleMapsScriptPromise;
+}
+
 export default function LocationPickerMap({
   initialName = '',
   initialArea = 'Hyderabad',
+  initialAddress = '',
   initialLat = null,
   initialLng = null,
   onSave,
@@ -32,7 +50,11 @@ export default function LocationPickerMap({
   const mapRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const markerRef = useRef(null);
+  const googleGeocoderRef = useRef(null);
+  const searchBoxRef = useRef(null);
+  const skipNextGeocodeRef = useRef(Boolean(initialName));
 
+  const [useGoogleMap, setUseGoogleMap] = useState(false);
   const [searchQuery, setSearchQuery] = useState(initialName || '');
   const [suggestions, setSuggestions] = useState([]);
   const [searching, setSearching] = useState(false);
@@ -40,6 +62,7 @@ export default function LocationPickerMap({
 
   const [stopName, setStopName] = useState(initialName || '');
   const [areaName, setAreaName] = useState(initialArea || 'Hyderabad');
+  const [address, setAddress] = useState(initialAddress || '');
   const [coords, setCoords] = useState(
     typeof initialLat === 'number' && typeof initialLng === 'number'
       ? { lat: initialLat, lng: initialLng }
@@ -48,58 +71,167 @@ export default function LocationPickerMap({
   const [hasPicked, setHasPicked] = useState(
     typeof initialLat === 'number' && typeof initialLng === 'number'
   );
+  const [reversing, setReversing] = useState(false);
 
-  // Initialize Leaflet map
+  useClickOutside(searchBoxRef, () => setShowDropdown(false), showDropdown);
+
+  const updateReverseAddress = async (lat, lng) => {
+    setReversing(true);
+    try {
+      if (googleGeocoderRef.current) {
+        googleGeocoderRef.current.geocode({ location: { lat, lng } }, (results, status) => {
+          if (status === 'OK' && results?.[0]) {
+            setAddress(results[0].formatted_address || '');
+            const comps = results[0].address_components || [];
+            const loc =
+              comps.find((c) => c.types.includes('sublocality_level_1') || c.types.includes('neighborhood'))
+                ?.long_name ||
+              comps.find((c) => c.types.includes('locality'))?.long_name;
+            if (loc) setAreaName(loc);
+          }
+          setReversing(false);
+        });
+        return;
+      }
+
+      const res = await stopAPI.reverseGeocode(lat, lng);
+      if (res.data?.success && res.data.result) {
+        if (res.data.result.address) setAddress(res.data.result.address);
+        if (res.data.result.area) setAreaName(res.data.result.area);
+      }
+    } catch (e) {
+      // Ignore reverse lookup errors
+    } finally {
+      setReversing(false);
+    }
+  };
+
+  // Initialize either Google Maps (when key configured) or Leaflet + OpenStreetMap
   useEffect(() => {
-    if (!mapRef.current || mapInstanceRef.current) return;
-
+    let cancelled = false;
     const startLat = typeof initialLat === 'number' ? initialLat : HYDERABAD_CENTER[0];
     const startLng = typeof initialLng === 'number' ? initialLng : HYDERABAD_CENTER[1];
+    const startZoom = typeof initialLat === 'number' ? 16 : 12;
 
-    const map = L.map(mapRef.current, {
-      center: [startLat, startLng],
-      zoom: typeof initialLat === 'number' ? 16 : 12,
-      tap: true,
-      touchZoom: true,
-    });
+    async function initMap() {
+      let gKey = null;
+      try {
+        const cfg = await authAPI.getConfig();
+        if (cfg.data?.googleMapsEnabled && cfg.data?.googleMapsApiKey) {
+          gKey = cfg.data.googleMapsApiKey;
+        }
+      } catch (e) {}
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap | Hyderabad',
-      maxZoom: 19,
-    }).addTo(map);
+      if (cancelled || !mapRef.current) return;
 
-    const marker = L.marker([startLat, startLng], {
-      draggable: true,
-      icon: createDraggablePinIcon(),
-    }).addTo(map);
+      if (gKey) {
+        try {
+          await loadGoogleMapsScript(gKey);
+          if (cancelled || !mapRef.current || !window.google?.maps) return;
 
-    marker.on('dragend', () => {
-      const pos = marker.getLatLng();
-      setCoords({ lat: Number(pos.lat.toFixed(6)), lng: Number(pos.lng.toFixed(6)) });
-      setHasPicked(true);
-    });
+          const gMap = new window.google.maps.Map(mapRef.current, {
+            center: { lat: startLat, lng: startLng },
+            zoom: startZoom,
+            mapTypeControl: false,
+            streetViewControl: false,
+          });
 
-    map.on('click', (e) => {
-      const { lat, lng } = e.latlng;
-      marker.setLatLng([lat, lng]);
-      setCoords({ lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) });
-      setHasPicked(true);
-    });
+          const gMarker = new window.google.maps.Marker({
+            position: { lat: startLat, lng: startLng },
+            map: gMap,
+            draggable: true,
+          });
 
-    mapInstanceRef.current = map;
-    markerRef.current = marker;
+          googleGeocoderRef.current = new window.google.maps.Geocoder();
 
-    setTimeout(() => map.invalidateSize(), 200);
+          gMarker.addListener('dragend', () => {
+            const pos = gMarker.getPosition();
+            const lat = Number(pos.lat().toFixed(6));
+            const lng = Number(pos.lng().toFixed(6));
+            setCoords({ lat, lng });
+            setHasPicked(true);
+            updateReverseAddress(lat, lng);
+          });
+
+          gMap.addListener('click', (e) => {
+            const lat = Number(e.latLng.lat().toFixed(6));
+            const lng = Number(e.latLng.lng().toFixed(6));
+            gMarker.setPosition({ lat, lng });
+            setCoords({ lat, lng });
+            setHasPicked(true);
+            updateReverseAddress(lat, lng);
+          });
+
+          mapInstanceRef.current = { type: 'google', map: gMap };
+          markerRef.current = { type: 'google', marker: gMarker };
+          setUseGoogleMap(true);
+          return;
+        } catch (err) {
+          console.warn('Falling back to Leaflet map:', err.message);
+        }
+      }
+
+      if (mapInstanceRef.current) return;
+
+      const map = L.map(mapRef.current, {
+        center: [startLat, startLng],
+        zoom: startZoom,
+        tap: true,
+        touchZoom: true,
+      });
+
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap | Hyderabad',
+        maxZoom: 19,
+      }).addTo(map);
+
+      const marker = L.marker([startLat, startLng], {
+        draggable: true,
+        icon: createDraggablePinIcon(),
+      }).addTo(map);
+
+      marker.on('dragend', () => {
+        const pos = marker.getLatLng();
+        const lat = Number(pos.lat.toFixed(6));
+        const lng = Number(pos.lng.toFixed(6));
+        setCoords({ lat, lng });
+        setHasPicked(true);
+        updateReverseAddress(lat, lng);
+      });
+
+      map.on('click', (e) => {
+        const lat = Number(e.latlng.lat.toFixed(6));
+        const lng = Number(e.latlng.lng.toFixed(6));
+        marker.setLatLng([lat, lng]);
+        setCoords({ lat, lng });
+        setHasPicked(true);
+        updateReverseAddress(lat, lng);
+      });
+
+      mapInstanceRef.current = { type: 'leaflet', map };
+      markerRef.current = { type: 'leaflet', marker };
+      setTimeout(() => map.invalidateSize(), 200);
+    }
+
+    initMap();
 
     return () => {
-      map.remove();
+      cancelled = true;
+      if (mapInstanceRef.current?.type === 'leaflet') {
+        mapInstanceRef.current.map.remove();
+      }
       mapInstanceRef.current = null;
       markerRef.current = null;
     };
   }, []);
 
-  // Debounced Hyderabad place search
+  // Debounced location search (Google Places via backend/JS + Nominatim + Local Shared Stops)
   useEffect(() => {
+    if (skipNextGeocodeRef.current) {
+      skipNextGeocodeRef.current = false;
+      return;
+    }
+
     const q = searchQuery.trim();
     if (!q || q.length < 2) {
       setSuggestions([]);
@@ -124,18 +256,30 @@ export default function LocationPickerMap({
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
+  const moveMarkerAndMap = (lat, lng, zoom = 16) => {
+    if (!mapInstanceRef.current || !markerRef.current) return;
+    if (mapInstanceRef.current.type === 'google') {
+      markerRef.current.marker.setPosition({ lat, lng });
+      mapInstanceRef.current.map.panTo({ lat, lng });
+      mapInstanceRef.current.map.setZoom(zoom);
+    } else {
+      markerRef.current.marker.setLatLng([lat, lng]);
+      mapInstanceRef.current.map.setView([lat, lng], zoom, { animate: true });
+    }
+  };
+
   const handleSelectSuggestion = (item) => {
+    skipNextGeocodeRef.current = true;
     setShowDropdown(false);
     setSearchQuery(item.name);
     setStopName(item.name);
     setAreaName(item.area || 'Hyderabad');
-    setCoords({ lat: item.latitude, lng: item.longitude });
+    setAddress(item.address || item.displayName || `${item.name}, Hyderabad`);
+    const lat = Number(Number(item.latitude).toFixed(6));
+    const lng = Number(Number(item.longitude).toFixed(6));
+    setCoords({ lat, lng });
     setHasPicked(true);
-
-    if (mapInstanceRef.current && markerRef.current) {
-      markerRef.current.setLatLng([item.latitude, item.longitude]);
-      mapInstanceRef.current.setView([item.latitude, item.longitude], 16, { animate: true });
-    }
+    moveMarkerAndMap(lat, lng, 17);
   };
 
   const handleSave = (e) => {
@@ -147,6 +291,7 @@ export default function LocationPickerMap({
     onSave({
       name: stopName.trim(),
       area: areaName.trim() || 'Hyderabad',
+      address: address.trim() || `${stopName.trim()}, ${areaName.trim() || 'Hyderabad'}`,
       latitude: coords.lat,
       longitude: coords.lng,
     });
@@ -154,10 +299,10 @@ export default function LocationPickerMap({
 
   return (
     <form onSubmit={handleSave} className="space-y-4">
-      {/* 1. Search Hyderabad Place */}
-      <div className="relative">
+      {/* 1. Location Search */}
+      <div className="relative" ref={searchBoxRef}>
         <label className="block text-xs font-semibold text-campus-dark mb-1">
-          Search Place in Hyderabad
+          Search Location ({useGoogleMap ? 'Google Maps Places & Shared Stops' : 'Map Search & Shared Stops'})
         </label>
         <div className="relative">
           <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -177,7 +322,6 @@ export default function LocationPickerMap({
           )}
         </div>
 
-        {/* Suggestions Dropdown */}
         {showDropdown && suggestions.length > 0 && (
           <div className="absolute left-0 right-0 mt-1 bg-white border border-campus-border rounded-xl shadow-elevated z-[1000] max-h-56 overflow-y-auto divide-y divide-campus-border">
             {suggestions.map((item) => (
@@ -188,8 +332,15 @@ export default function LocationPickerMap({
                 className="w-full text-left px-3.5 py-2.5 hover:bg-blue-50/70 transition flex items-start gap-2.5"
               >
                 <MapPin className="w-4 h-4 text-campus-royal shrink-0 mt-0.5" />
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-campus-navy truncate">{item.name}</div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-campus-navy truncate">{item.name}</span>
+                    {item.isSavedStop && (
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 text-campus-teal shrink-0">
+                        Shared Stop
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[11px] text-campus-muted line-clamp-1">{item.displayName}</div>
                 </div>
               </button>
@@ -198,33 +349,56 @@ export default function LocationPickerMap({
         )}
       </div>
 
-      {/* 2. Stop Display Name (auto-filled from search, editable if desired) */}
+      {/* 2. Stop Name & Locality */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label className="block text-xs font-semibold text-campus-dark mb-1">Stop Name</label>
+          <input
+            type="text"
+            required
+            value={stopName}
+            onChange={(e) => setStopName(e.target.value)}
+            placeholder="e.g. Mehdipatnam"
+            className="w-full px-3.5 py-2 text-sm sm:text-xs rounded-xl border border-campus-border bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-semibold text-campus-dark mb-1">Area / Locality</label>
+          <input
+            type="text"
+            value={areaName}
+            onChange={(e) => setAreaName(e.target.value)}
+            placeholder="e.g. Mehdipatnam"
+            className="w-full px-3.5 py-2 text-sm sm:text-xs rounded-xl border border-campus-border bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
+          />
+        </div>
+      </div>
+
+      {/* 3. Address */}
       <div>
-        <label className="block text-xs font-semibold text-campus-dark mb-1">
-          Stop Name
-        </label>
+        <div className="flex items-center justify-between mb-1">
+          <label className="block text-xs font-semibold text-campus-dark">Selected Location Address</label>
+          {reversing && <span className="text-[10px] text-campus-royal font-medium">Updating address...</span>}
+        </div>
         <input
           type="text"
-          required
-          value={stopName}
-          onChange={(e) => setStopName(e.target.value)}
-          placeholder="e.g. Mehdipatnam"
-          className="w-full px-3.5 py-2.5 text-sm sm:text-xs rounded-xl border border-campus-border bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
+          value={address}
+          onChange={(e) => setAddress(e.target.value)}
+          placeholder="Auto-filled from map selection or marker adjustment"
+          className="w-full px-3.5 py-2 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20"
         />
       </div>
 
-      {/* 3. Interactive Hyderabad Map to Drag or Tap Pin */}
+      {/* 4. Interactive Map to Drag Marker or Click */}
       <div>
         <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
           <span className="text-xs font-semibold text-campus-dark flex items-center gap-1.5">
             <Navigation className="w-3.5 h-3.5 text-campus-royal" />
             Drag marker or tap anywhere on the map to adjust exact stop position
           </span>
-          {hasPicked && (
-            <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-              Pin Positioned
-            </span>
-          )}
+          <span className="text-[11px] font-mono font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+            {coords.lat.toFixed(6)}, {coords.lng.toFixed(6)} {hasPicked ? '• Ready' : ''}
+          </span>
         </div>
 
         <div className="relative rounded-xl overflow-hidden border border-campus-border shadow-soft">
@@ -232,7 +406,7 @@ export default function LocationPickerMap({
         </div>
       </div>
 
-      {/* 4. Actions */}
+      {/* 5. Actions */}
       <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-3 border-t border-campus-border">
         <button
           type="button"
@@ -247,7 +421,7 @@ export default function LocationPickerMap({
           className="px-5 py-2.5 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white text-xs font-bold shadow-sm transition flex items-center justify-center gap-1.5 disabled:opacity-60"
         >
           {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-          Save Location
+          Save Stop Location
         </button>
       </div>
     </form>

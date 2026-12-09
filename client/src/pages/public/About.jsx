@@ -1,13 +1,13 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { Bus, MapPin, ShieldCheck, Clock, Bell, Radio, ArrowLeft, CheckCircle2 } from 'lucide-react';
+import { Bus, MapPin, ShieldCheck, Clock, Bell, Radio, ArrowLeft } from 'lucide-react';
 
 export default function About() {
   const features = [
     {
       icon: Radio,
-      title: 'Real-Time Bus Tracking',
-      desc: 'Continuous live GPS tracking powered by Socket.IO and high-precision mapping with Leaflet and Google Maps fallbacks.',
+      title: 'Real-Time Multi-College Bus Tracking',
+      desc: 'Continuous live GPS tracking powered by Socket.IO and interactive mapping across multiple colleges.',
     },
     {
       icon: Clock,
@@ -16,23 +16,23 @@ export default function About() {
     },
     {
       icon: ShieldCheck,
-      title: 'Passenger Safety & SOS',
-      desc: 'Instant driver emergency broadcast with audio-visual alerts dispatched directly to campus transport administrators.',
+      title: 'Verified Driver Approval & SOS Safety',
+      desc: 'College-specific driver onboarding with administrator approval and instant emergency SOS alerts.',
     },
     {
       icon: MapPin,
-      title: 'Smart Stop Sequencing',
-      desc: 'Detailed stops timeline displaying ordered routes, landmarks, boarding counts, and approaching notifications.',
+      title: 'Shared Bus Stop Registry & Road Routing',
+      desc: 'Colleges can reuse shared predefined bus stops or search & pin new stops on the map with road-snapped routes.',
     },
     {
       icon: Bell,
       title: 'Multi-Channel Notifications',
-      desc: 'Immediate delay alerts, schedule updates, and urgent messages delivered via in-app feeds, Gmail SMTP, and MSG91 SMS.',
+      desc: 'Immediate delay alerts, OTP verification, and urgent messages delivered via In-App, Gmail SMTP, and MSG91 SMS.',
     },
     {
       icon: Bus,
-      title: 'Comprehensive Fleet Control',
-      desc: 'Complete administrative command over buses, routes, drivers, student allocations, and daily transit attendance reports.',
+      title: 'College-Isolated Fleet Command',
+      desc: 'Each college administrator manages their own buses, routes, drivers, student allocations, and attendance reports.',
     },
   ];
 
@@ -49,24 +49,20 @@ export default function About() {
           </Link>
         </div>
 
-        {/* Hero Card */}
         <div className="bg-white rounded-2xl p-8 sm:p-10 border border-campus-border shadow-card mb-8">
           <div className="inline-flex items-center gap-2 px-3 py-1 bg-blue-50 text-campus-royal border border-blue-200 rounded-full text-xs font-semibold mb-4">
             <Bus className="w-3.5 h-3.5" />
-            Institutional Smart Transportation
+            Multi-College Smart Transit Platform
           </div>
           <h1 className="text-3xl font-extrabold text-campus-navy tracking-tight sm:text-4xl">
-            CampusBus – Vasavi College of Engineering (VCE)
+            Campus Bus Mate
           </h1>
           <p className="mt-4 text-sm sm:text-base text-campus-muted leading-relaxed">
-            CampusBus is an enterprise-grade transit operations and live student tracking platform built for
-            Vasavi College of Engineering, Ibrahimbagh, Hyderabad (Academic Year 2026–27).
-            It connects drivers, students, and transport administrators through real-time GPS telemetry,
-            Hyderabad road-network routing, stop-by-stop ETAs, safety broadcasts, and attendance management.
+            Campus Bus Mate is a multi-college bus management and live GPS tracking platform connecting
+            students, verified drivers, and college transport administrators on a unified, secure architecture.
           </p>
         </div>
 
-        {/* Feature Grid */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 mb-8">
           {features.map((feat, idx) => {
             const Icon = feat.icon;
@@ -85,12 +81,11 @@ export default function About() {
           })}
         </div>
 
-        {/* Design System Reference */}
         <div className="bg-campus-navy text-white rounded-2xl p-8 shadow-card flex flex-col sm:flex-row items-center justify-between gap-6">
           <div>
-            <h3 className="text-lg font-bold">Ready to experience real-time tracking?</h3>
+            <h3 className="text-lg font-bold">Ready to track your campus bus?</h3>
             <p className="text-xs text-slate-300 mt-1">
-              Sign in with your student, driver, or administrative credentials to get started.
+              Sign in or register as a student or driver to get started.
             </p>
           </div>
           <Link

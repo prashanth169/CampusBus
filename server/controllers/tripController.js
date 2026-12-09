@@ -5,6 +5,7 @@ const BusLocation = require('../models/BusLocation');
 const Route = require('../models/Route');
 const { determineNextStop, headingToDirection } = require('../services/geoService');
 const { createAndSendNotification } = require('../services/notificationService');
+const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 let socketIO = null;
 exports.setSocketIO = (io) => {
@@ -19,15 +20,16 @@ exports.startTrip = async (req, res) => {
   try {
     const { busId, tripType = 'morning_pickup' } = req.body;
 
-    // Resolve driver
     let driver;
     if (req.user.role === 'driver') {
       driver = await Driver.findOne({ user: req.user._id }).populate('assignedBus');
     } else {
-      // Admin starting a trip
-      const bus = await Bus.findById(busId).populate('assignedDriver');
-      if (bus && bus.assignedDriver) {
-        driver = await Driver.findById(bus.assignedDriver);
+      const busCheck = await Bus.findById(busId).populate('assignedDriver');
+      if (busCheck && !assertCollegeAccess(req, busCheck.collegeId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
+      }
+      if (busCheck && busCheck.assignedDriver) {
+        driver = await Driver.findById(busCheck.assignedDriver);
       }
     }
 
@@ -44,7 +46,6 @@ exports.startTrip = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Assigned bus does not have a route configured.' });
     }
 
-    // Check for conflicting active trips
     const existingBusTrip = await Trip.findOne({
       bus: bus._id,
       status: { $in: ['in_progress', 'delayed'] },
@@ -70,10 +71,11 @@ exports.startTrip = async (req, res) => {
     }
 
     const route = await Route.findById(bus.assignedRoute._id || bus.assignedRoute).populate('stops.stop');
-
     const firstStop = route?.stops?.[0]?.stop || null;
+    const collegeId = bus.collegeId || driver.collegeId || route?.collegeId || null;
 
     const trip = new Trip({
+      collegeId,
       bus: bus._id,
       driver: driver._id,
       route: route._id,
@@ -93,30 +95,28 @@ exports.startTrip = async (req, res) => {
 
     await trip.save();
 
-    // Update Bus
     bus.status = 'on_trip';
     bus.deviceStatus = 'online';
     await bus.save();
 
-    // Update Driver
     driver.currentTrip = trip._id;
     driver.status = 'on_duty';
     await driver.save();
 
-    // Broadcast Socket event
     if (socketIO) {
       socketIO.to(`bus_${bus._id}`).emit('trip_started', {
         tripId: trip._id,
         busId: bus._id,
+        collegeId,
         busNumber: bus.busNumber,
         route: { name: route.name, code: route.code },
         startTime: trip.startTime,
       });
-      socketIO.emit('fleet_update', { busId: bus._id, status: 'on_trip', activeTripId: trip._id });
+      socketIO.emit('fleet_update', { busId: bus._id, collegeId, status: 'on_trip', activeTripId: trip._id });
     }
 
-    // Send notification
     await createAndSendNotification({
+      collegeId,
       title: `Trip Started: Bus ${bus.busNumber}`,
       message: `Bus ${bus.busNumber} has started its journey on route ${route.name}.`,
       type: 'trip_started',
@@ -160,7 +160,6 @@ exports.updateTripLocation = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Active trip not found or already completed.' });
     }
 
-    // Verify authorized driver owns this trip (unless admin/superadmin)
     if (req.user.role === 'driver') {
       const driver = await Driver.findOne({ user: req.user._id });
       if (!driver || String(driver._id) !== String(trip.driver)) {
@@ -173,7 +172,6 @@ exports.updateTripLocation = async (req, res) => {
 
     const timestamp = new Date();
 
-    // 1. Save to BusLocation history
     await BusLocation.create({
       trip: trip._id,
       bus: trip.bus,
@@ -186,7 +184,6 @@ exports.updateTripLocation = async (req, res) => {
       timestamp,
     });
 
-    // 2. Append to trip's lightweight polyline
     trip.polylineHistory.push({
       latitude: Number(latitude),
       longitude: Number(longitude),
@@ -195,7 +192,6 @@ exports.updateTripLocation = async (req, res) => {
       timestamp,
     });
 
-    // Determine upcoming stop & per-stop ETAs
     let upcomingStops = [];
     if (trip.route && trip.route.stops && trip.route.stops.length > 0) {
       const sortedStops = trip.route.stops.slice().sort((a, b) => a.order - b.order);
@@ -217,7 +213,6 @@ exports.updateTripLocation = async (req, res) => {
         trip.currentStopIndex = nextStopInfo.order;
         upcomingStops = nextStopInfo.upcomingStops || [];
 
-        // Auto notification if approaching (<500m)
         if (nextStopInfo.isApproaching && socketIO) {
           socketIO.to(`bus_${trip.bus}`).emit('bus_approaching_stop', {
             busId: trip.bus,
@@ -231,7 +226,6 @@ exports.updateTripLocation = async (req, res) => {
 
     await trip.save();
 
-    // 3. Update Bus currentLocation
     await Bus.findByIdAndUpdate(trip.bus, {
       currentLocation: {
         latitude: Number(latitude),
@@ -246,6 +240,7 @@ exports.updateTripLocation = async (req, res) => {
     const locationPayload = {
       tripId: trip._id,
       busId: trip.bus,
+      collegeId: trip.collegeId || null,
       latitude: Number(latitude),
       longitude: Number(longitude),
       speed: Number(speed),
@@ -260,10 +255,10 @@ exports.updateTripLocation = async (req, res) => {
       timestamp,
     };
 
-    // Broadcast via Socket.IO
     if (socketIO) {
       socketIO.to(`bus_${trip.bus}`).emit('bus_location_update', locationPayload);
       socketIO.to('role_admin').emit('fleet_location_update', locationPayload);
+      socketIO.to('role_superadmin').emit('fleet_location_update', locationPayload);
     }
 
     return res.status(200).json({
@@ -283,7 +278,7 @@ exports.reportDelay = async (req, res) => {
   try {
     const { delayMinutes, reason, notifyViaEmail, notifyViaSms } = req.body;
     const trip = await Trip.findById(req.params.id)
-      .populate('bus', 'busNumber')
+      .populate('bus', 'busNumber collegeId')
       .populate('route', 'name');
 
     if (!trip) {
@@ -305,6 +300,7 @@ exports.reportDelay = async (req, res) => {
     }
 
     await createAndSendNotification({
+      collegeId: trip.collegeId || trip.bus?.collegeId || null,
       title: `Bus ${trip.bus.busNumber} Delayed`,
       message: `Bus ${trip.bus.busNumber} on route ${trip.route?.name} is delayed by approx ${trip.delayMinutes} mins due to ${trip.delayReason}.`,
       type: 'delay',
@@ -332,7 +328,7 @@ exports.reportEmergency = async (req, res) => {
   try {
     const { message = 'Emergency assistance required immediately!' } = req.body;
     const trip = await Trip.findById(req.params.id)
-      .populate('bus', 'busNumber currentLocation')
+      .populate('bus', 'busNumber currentLocation collegeId')
       .populate('driver')
       .populate('route', 'name');
 
@@ -347,10 +343,13 @@ exports.reportEmergency = async (req, res) => {
     };
     await trip.save();
 
+    const collegeId = trip.collegeId || trip.bus?.collegeId || null;
+
     if (socketIO) {
       socketIO.emit('emergency_alert', {
         tripId: trip._id,
         busId: trip.bus._id,
+        collegeId,
         busNumber: trip.bus.busNumber,
         message,
         location: trip.bus.currentLocation,
@@ -359,6 +358,7 @@ exports.reportEmergency = async (req, res) => {
     }
 
     await createAndSendNotification({
+      collegeId,
       title: `EMERGENCY ALERT: Bus ${trip.bus.busNumber}`,
       message: `URGENT: ${message} reported on Bus ${trip.bus.busNumber} (${trip.route?.name}).`,
       type: 'emergency',
@@ -389,21 +389,25 @@ exports.completeTrip = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Trip not found.' });
     }
 
+    if (req.user.role === 'admin' && !assertCollegeAccess(req, trip.collegeId || trip.bus?.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Trip belongs to another college.' });
+    }
+
     trip.status = 'completed';
     trip.endTime = new Date();
     await trip.save();
 
-    // Free up driver
     await Driver.findByIdAndUpdate(trip.driver, {
       currentTrip: null,
       status: 'available',
     });
 
-    // Free up bus
     await Bus.findByIdAndUpdate(trip.bus._id, {
       status: 'active',
       deviceStatus: 'offline',
     });
+
+    const collegeId = trip.collegeId || trip.bus?.collegeId || null;
 
     if (socketIO) {
       socketIO.to(`bus_${trip.bus._id}`).emit('trip_completed', {
@@ -411,10 +415,11 @@ exports.completeTrip = async (req, res) => {
         busId: trip.bus._id,
         endTime: trip.endTime,
       });
-      socketIO.emit('fleet_update', { busId: trip.bus._id, status: 'active', activeTripId: null });
+      socketIO.emit('fleet_update', { busId: trip.bus._id, collegeId, status: 'active', activeTripId: null });
     }
 
     await createAndSendNotification({
+      collegeId,
       title: `Trip Completed: Bus ${trip.bus.busNumber}`,
       message: `Bus ${trip.bus.busNumber} has safely completed its trip on route ${trip.route?.name}.`,
       type: 'trip_completed',
@@ -435,12 +440,24 @@ exports.completeTrip = async (req, res) => {
 };
 
 /**
- * Get active trips (for fleet monitoring)
+ * Get active trips (college-scoped for admins)
  * GET /api/trips/active
  */
 exports.getActiveTrips = async (req, res) => {
   try {
-    const trips = await Trip.find({ status: { $in: ['in_progress', 'delayed'] } })
+    const scopeCollegeId = resolveAdminCollegeScope(req, req.query.collegeId);
+    const query = { status: { $in: ['in_progress', 'delayed'] } };
+
+    if (req.user?.role === 'admin') {
+      if (!scopeCollegeId) {
+        return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
+      }
+      query.collegeId = scopeCollegeId;
+    } else if (scopeCollegeId) {
+      query.collegeId = scopeCollegeId;
+    }
+
+    const trips = await Trip.find(query)
       .populate('bus')
       .populate({
         path: 'driver',
@@ -463,13 +480,23 @@ exports.getActiveTrips = async (req, res) => {
 };
 
 /**
- * Get trip history with filters
+ * Get trip history with filters (college-scoped for admins)
  * GET /api/trips/history
  */
 exports.getTripHistory = async (req, res) => {
   try {
-    const { busId, driverId, routeId, status, page = 1, limit = 20 } = req.query;
+    const { busId, driverId, routeId, status, page = 1, limit = 20, collegeId: qCollegeId } = req.query;
+    const scopeCollegeId = resolveAdminCollegeScope(req, qCollegeId);
     const query = {};
+
+    if (req.user?.role === 'admin') {
+      if (!scopeCollegeId) {
+        return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
+      }
+      query.collegeId = scopeCollegeId;
+    } else if (scopeCollegeId) {
+      query.collegeId = scopeCollegeId;
+    }
 
     if (busId) query.bus = busId;
     if (driverId) query.driver = driverId;
@@ -521,6 +548,10 @@ exports.getTripById = async (req, res) => {
 
     if (!trip) {
       return res.status(404).json({ success: false, message: 'Trip not found.' });
+    }
+
+    if (req.user?.role === 'admin' && !assertCollegeAccess(req, trip.collegeId || trip.bus?.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Trip belongs to another college.' });
     }
 
     return res.status(200).json({

@@ -1,19 +1,17 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { busAPI, studentAPI } from '../../services/api';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { busAPI, studentAPI, collegeAPI, routeAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import UniversalMap from '../../components/UniversalMap';
+import SearchableSelect from '../../components/SearchableSelect';
 import {
   Navigation,
-  Bus,
   Clock,
-  Compass,
   AlertTriangle,
   RefreshCw,
-  MapPin,
   Search,
   WifiOff,
-  CheckCircle2,
-  User,
+  Building2,
 } from 'lucide-react';
 
 function formatHeading(deg) {
@@ -29,9 +27,19 @@ function formatDistance(meters) {
 }
 
 export default function LiveBusTracking() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialCollegeParam = searchParams.get('collegeId') || '';
+  const initialBusParam = searchParams.get('busId') || '';
+
+  const [colleges, setColleges] = useState([]);
+  const [selectedCollegeId, setSelectedCollegeId] = useState(initialCollegeParam);
+  const [routes, setRoutes] = useState([]);
+  const [selectedRouteFilter, setSelectedRouteFilter] = useState('');
+  const [stopFilter, setStopFilter] = useState('');
   const [buses, setBuses] = useState([]);
   const [busSearch, setBusSearch] = useState('');
-  const [selectedBusId, setSelectedBusId] = useState(null);
+
+  const [selectedBusId, setSelectedBusId] = useState(initialBusParam || null);
   const [selectedStopId, setSelectedStopId] = useState(null);
 
   const [liveData, setLiveData] = useState(null);
@@ -40,12 +48,21 @@ export default function LiveBusTracking() {
   const selectedBusIdRef = useRef(null);
 
   useEffect(() => {
-    loadInitialBuses();
+    loadInitialData();
   }, []);
 
   useEffect(() => {
+    if (!loading) {
+      fetchCollegeData(selectedCollegeId);
+    }
+  }, [selectedCollegeId]);
+
+  useEffect(() => {
     selectedBusIdRef.current = selectedBusId;
-    if (!selectedBusId) return;
+    if (!selectedBusId) {
+      setLiveData(null);
+      return;
+    }
 
     fetchBusLiveStatus(selectedBusId);
     const socket = getSocket();
@@ -109,7 +126,6 @@ export default function LiveBusTracking() {
     socket.on('trip_delayed', handleDelay);
     socket.on('bus_approaching_stop', handleApproaching);
 
-    // 8-second real-time polling backup for active trips
     const pollInterval = setInterval(() => {
       if (selectedBusIdRef.current) {
         fetchBusLiveStatus(selectedBusIdRef.current);
@@ -127,29 +143,79 @@ export default function LiveBusTracking() {
     };
   }, [selectedBusId]);
 
-  const loadInitialBuses = async () => {
+  const loadInitialData = async () => {
     try {
-      const [busesRes, myRes] = await Promise.all([
-        busAPI.getAll(),
+      const [colRes, myRes] = await Promise.all([
+        collegeAPI.getAll(),
         studentAPI.getMyDashboard().catch(() => ({ data: { success: false } })),
       ]);
 
-      if (busesRes.data.success) {
-        setBuses(busesRes.data.buses);
-        const myBusId = myRes.data?.bus?._id;
-        const myStopId = myRes.data?.assignedStop?._id;
-        if (myStopId) setSelectedStopId(myStopId);
+      if (colRes.data.success) {
+        setColleges(colRes.data.colleges || []);
+      }
 
-        if (myBusId) {
-          setSelectedBusId(myBusId);
-        } else if (busesRes.data.buses.length > 0) {
-          setSelectedBusId(busesRes.data.buses[0]._id);
+      const defaultCollegeId =
+        initialCollegeParam ||
+        myRes.data?.college?._id ||
+        myRes.data?.student?.collegeId?._id ||
+        '';
+      if (defaultCollegeId) {
+        setSelectedCollegeId(String(defaultCollegeId));
+      }
+
+      const myStopId = myRes.data?.assignedStop?._id;
+      if (myStopId) setSelectedStopId(myStopId);
+
+      const params = defaultCollegeId ? { collegeId: defaultCollegeId } : {};
+      const [busesRes, routesRes] = await Promise.all([
+        busAPI.getAll(params),
+        routeAPI.getAll(params),
+      ]);
+
+      if (routesRes.data.success) setRoutes(routesRes.data.routes || []);
+      if (busesRes.data.success) {
+        const list = busesRes.data.buses || [];
+        setBuses(list);
+        if (initialBusParam && list.some((b) => String(b._id) === String(initialBusParam))) {
+          setSelectedBusId(initialBusParam);
+        } else if (myRes.data?.bus?._id && list.some((b) => String(b._id) === String(myRes.data.bus._id))) {
+          setSelectedBusId(myRes.data.bus._id);
+        } else if (list.length > 0) {
+          setSelectedBusId(list[0]._id);
         }
       }
     } catch (e) {
       console.warn(e);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const fetchCollegeData = async (collegeId) => {
+    try {
+      const params = collegeId ? { collegeId } : {};
+      const [busesRes, routesRes] = await Promise.all([
+        busAPI.getAll(params),
+        routeAPI.getAll(params),
+      ]);
+
+      if (routesRes.data.success) setRoutes(routesRes.data.routes || []);
+      setSelectedRouteFilter('');
+      setStopFilter('');
+
+      if (busesRes.data.success) {
+        const list = busesRes.data.buses || [];
+        setBuses(list);
+        if (list.length > 0) {
+          setSelectedBusId((prev) =>
+            list.some((b) => String(b._id) === String(prev)) ? prev : list[0]._id
+          );
+        } else {
+          setSelectedBusId(null);
+        }
+      }
+    } catch (e) {
+      console.warn(e);
     }
   };
 
@@ -164,15 +230,45 @@ export default function LiveBusTracking() {
     }
   };
 
-  const filteredBuses = buses.filter((b) => {
-    if (!busSearch.trim()) return true;
-    const term = busSearch.trim().toLowerCase();
-    return (
-      b.busNumber?.toLowerCase().includes(term) ||
-      b.assignedRoute?.name?.toLowerCase().includes(term) ||
-      b.assignedRoute?.startingLocation?.toLowerCase().includes(term)
-    );
-  });
+  const availableStopsForFilter = useMemo(() => {
+    const map = new Map();
+    buses.forEach((b) => {
+      (b.assignedRoute?.stops || []).forEach((s) => {
+        if (s.stop?._id) {
+          map.set(String(s.stop._id), s.stop);
+        }
+      });
+    });
+    return Array.from(map.values()).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  }, [buses]);
+
+  const filteredBuses = useMemo(() => {
+    return buses.filter((b) => {
+      if (selectedRouteFilter && String(b.assignedRoute?._id) !== String(selectedRouteFilter)) {
+        return false;
+      }
+      if (
+        stopFilter &&
+        !(b.assignedRoute?.stops || []).some((s) => String(s.stop?._id || s.stop) === String(stopFilter))
+      ) {
+        return false;
+      }
+      if (!busSearch.trim()) return true;
+      const term = busSearch.trim().toLowerCase();
+      return (
+        b.busNumber?.toLowerCase().includes(term) ||
+        b.registrationNumber?.toLowerCase().includes(term) ||
+        b.collegeId?.collegeName?.toLowerCase().includes(term) ||
+        b.assignedRoute?.name?.toLowerCase().includes(term) ||
+        b.assignedRoute?.startingLocation?.toLowerCase().includes(term) ||
+        b.assignedRoute?.stops?.some(
+          (s) =>
+            s.stop?.name?.toLowerCase().includes(term) ||
+            s.stop?.area?.toLowerCase().includes(term)
+        )
+      );
+    });
+  }, [buses, selectedRouteFilter, stopFilter, busSearch]);
 
   if (loading) {
     return (
@@ -191,7 +287,6 @@ export default function LiveBusTracking() {
   const upcomingStops = liveData?.upcomingStops || [];
   const currentStopOrder = trip?.currentStopIndex || 0;
 
-  // Selected stop distance & ETA lookup
   const selectedStopEntry = upcomingStops.find((u) => String(u.stopId) === String(selectedStopId));
   const selectedStopObj = stops.find((s) => String(s.stop?._id) === String(selectedStopId))?.stop;
 
@@ -202,10 +297,10 @@ export default function LiveBusTracking() {
         <div>
           <h1 className="text-lg sm:text-xl font-bold text-campus-navy flex items-center gap-2">
             <Navigation className="w-5 h-5 text-campus-royal" />
-            Student Live Bus Tracking (Hyderabad)
+            Multi-College Bus Search & Live Tracking
           </h1>
           <p className="text-xs text-campus-muted mt-0.5">
-            Track any Vasavi College of Engineering bus in real time using actual driver GPS telemetry.
+            Search and filter buses across colleges by college, route, bus number, or bus stop.
           </p>
         </div>
 
@@ -231,7 +326,74 @@ export default function LiveBusTracking() {
         </div>
       </div>
 
-      {/* Alert Banner */}
+      {/* Multi-College Filters Card */}
+      <div className="bg-white p-4 rounded-2xl border border-campus-border shadow-soft grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div>
+          <label className="block text-[11px] font-semibold text-campus-muted mb-1 flex items-center gap-1">
+            <Building2 className="w-3 h-3 text-campus-royal" />
+            College
+          </label>
+          <SearchableSelect
+            options={colleges}
+            value={selectedCollegeId}
+            onChange={(val) => {
+              setSelectedCollegeId(val);
+              setSearchParams(val ? { collegeId: val } : {});
+            }}
+            allowClear
+            clearLabel="All Colleges"
+            placeholder="All Colleges"
+            searchPlaceholder="Search college..."
+          />
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-semibold text-campus-muted mb-1">Filter by Route</label>
+          <SearchableSelect
+            options={routes}
+            value={selectedRouteFilter}
+            onChange={setSelectedRouteFilter}
+            allowClear
+            clearLabel="All Routes"
+            placeholder="All Routes"
+            searchPlaceholder="Search route..."
+            getOptionValue={(r) => r._id}
+            getOptionLabel={(r) => r.name || r.code}
+            getOptionSubLabel={(r) => r.startingLocation}
+          />
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-semibold text-campus-muted mb-1">Filter by Bus Stop</label>
+          <SearchableSelect
+            options={availableStopsForFilter}
+            value={stopFilter}
+            onChange={setStopFilter}
+            allowClear
+            clearLabel="All Bus Stops"
+            placeholder="All Bus Stops"
+            searchPlaceholder="Search bus stop..."
+            getOptionValue={(s) => s._id}
+            getOptionLabel={(s) => s.name}
+            getOptionSubLabel={(s) => s.area}
+          />
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-semibold text-campus-muted mb-1">Search Bus / Stop</label>
+          <div className="relative">
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={busSearch}
+              onChange={(e) => setBusSearch(e.target.value)}
+              placeholder="Bus no, route, or stop..."
+              className="w-full pl-9 pr-3 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none focus:border-campus-royal"
+            />
+          </div>
+        </div>
+      </div>
+
       {alertBanner && (
         <div className="p-3.5 rounded-2xl border bg-amber-50 border-amber-300 text-amber-900 flex items-center justify-between gap-3 text-xs font-semibold">
           <div className="flex items-center gap-2">
@@ -244,66 +406,72 @@ export default function LiveBusTracking() {
         </div>
       )}
 
-      {/* Main Split: Bus Selector Sidebar + Live Map & Telemetry */}
+      {/* Main Split */}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
-        {/* Left: Bus Search & Selector */}
-        <div className="bg-white p-4 rounded-2xl border border-campus-border shadow-soft flex flex-col max-h-[320px] lg:max-h-[680px]">
-          <div className="relative mb-3">
-            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={busSearch}
-              onChange={(e) => setBusSearch(e.target.value)}
-              placeholder="Search bus number or route..."
-              className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none"
-            />
+        {/* Left: Matching Buses */}
+        <div className="bg-white p-4 rounded-2xl border border-campus-border shadow-soft flex flex-col max-h-[340px] lg:max-h-[680px]">
+          <div className="flex items-center justify-between mb-2.5">
+            <span className="text-xs font-bold text-campus-navy">Available Buses</span>
+            <span className="text-[11px] font-semibold text-campus-muted">{filteredBuses.length} found</span>
           </div>
 
           <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-            {filteredBuses.map((b) => {
-              const isSelected = String(b._id) === String(selectedBusId);
-              const isOnTrip = b.status === 'on_trip';
-              return (
-                <button
-                  key={b._id}
-                  type="button"
-                  onClick={() => setSelectedBusId(b._id)}
-                  className={`w-full text-left p-3 rounded-xl border transition text-xs ${
-                    isSelected
-                      ? 'border-campus-royal bg-blue-50/60 shadow-xs'
-                      : 'border-campus-border hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-campus-navy">{b.busNumber}</span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        isOnTrip
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-slate-100 text-slate-600'
-                      }`}
-                    >
-                      {isOnTrip ? 'Live Trip' : 'Offline'}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-campus-muted mt-1 line-clamp-1">
-                    {b.assignedRoute?.name || 'Route Assigned'}
-                  </div>
-                </button>
-              );
-            })}
+            {filteredBuses.length === 0 ? (
+              <div className="text-center py-8 text-xs text-campus-muted">
+                No buses match the selected college/route/stop filters.
+              </div>
+            ) : (
+              filteredBuses.map((b) => {
+                const isSelected = String(b._id) === String(selectedBusId);
+                const isOnTrip = b.status === 'on_trip';
+                return (
+                  <button
+                    key={b._id}
+                    type="button"
+                    onClick={() => setSelectedBusId(b._id)}
+                    className={`w-full text-left p-3 rounded-xl border transition text-xs ${
+                      isSelected
+                        ? 'border-campus-royal bg-blue-50/60 shadow-xs'
+                        : 'border-campus-border hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-campus-navy">{b.busNumber}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          isOnTrip
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {isOnTrip ? 'Live Trip' : 'Offline'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-campus-muted mt-1 line-clamp-1">
+                      {b.assignedRoute?.name || 'No route assigned'}
+                    </div>
+                    {b.collegeId?.collegeName && (
+                      <div className="text-[10px] text-campus-teal font-semibold mt-0.5 truncate">
+                        {b.collegeId.collegeName}
+                      </div>
+                    )}
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
 
-        {/* Right: Bus Info Cards + Hyderabad Road Map + Upcoming/Completed Stops */}
+        {/* Right: Bus Info Cards + Map + Stops */}
         <div className="lg:col-span-3 space-y-4">
-          {/* Required Bus Information Grid */}
           <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft">
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 text-xs">
               <div className="p-3 rounded-xl bg-slate-50 border border-campus-border">
-                <span className="text-[11px] text-campus-muted block">Bus & Route</span>
+                <span className="text-[11px] text-campus-muted block">Bus & College</span>
                 <span className="font-bold text-campus-navy block mt-0.5">{liveData?.busNumber || '—'}</span>
-                <span className="text-[11px] text-campus-muted truncate block">{route?.name || '—'}</span>
+                <span className="text-[11px] text-campus-teal font-semibold truncate block">
+                  {liveData?.college?.collegeName || '—'}
+                </span>
               </div>
 
               <div className="p-3 rounded-xl bg-slate-50 border border-campus-border">
@@ -311,7 +479,9 @@ export default function LiveBusTracking() {
                 <span className="font-semibold text-campus-dark block mt-0.5 truncate">
                   {route?.startingLocation || '—'}
                 </span>
-                <span className="text-[11px] text-rose-700 font-semibold truncate block">→ VCE, Ibrahimbagh</span>
+                <span className="text-[11px] text-rose-700 font-semibold truncate block">
+                  → {route?.destination || liveData?.college?.collegeName || 'Campus'}
+                </span>
               </div>
 
               <div className="p-3 rounded-xl bg-slate-50 border border-campus-border">
@@ -326,9 +496,7 @@ export default function LiveBusTracking() {
                     </span>
                   </>
                 ) : (
-                  <span className="font-semibold text-slate-500 block mt-0.5">
-                    Awaiting Driver GPS
-                  </span>
+                  <span className="font-semibold text-slate-500 block mt-0.5">Awaiting Driver GPS</span>
                 )}
               </div>
 
@@ -345,16 +513,13 @@ export default function LiveBusTracking() {
               </div>
             </div>
 
-            {/* Last GPS Update & Selected Stop Distance Check */}
             <div className="mt-3 pt-3 border-t border-campus-border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
               <div className="text-campus-muted flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-campus-royal" />
                 <span>
                   Last GPS Update:{' '}
                   <strong className="text-campus-dark">
-                    {loc?.updatedAt
-                      ? new Date(loc.updatedAt).toLocaleString()
-                      : 'No live GPS signal transmitted yet'}
+                    {loc?.updatedAt ? new Date(loc.updatedAt).toLocaleString() : 'No live GPS signal transmitted yet'}
                   </strong>
                 </span>
               </div>
@@ -384,7 +549,6 @@ export default function LiveBusTracking() {
             </div>
           </div>
 
-          {/* Interactive Hyderabad Road Map */}
           <UniversalMap
             busLocation={isLiveTrip && hasRealGps ? loc : null}
             stops={stops}
@@ -399,7 +563,6 @@ export default function LiveBusTracking() {
             height="430px"
           />
 
-          {/* Upcoming & Completed Stops List with ETAs */}
           <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft">
             <h2 className="text-sm font-bold text-campus-navy mb-3">
               Route Stops Status & Stop-by-Stop ETA ({stops.length} Stops)

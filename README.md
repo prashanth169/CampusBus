@@ -1,199 +1,133 @@
-# CampusBus – Smart College Bus Tracking System
+# Campus Bus Mate – Multi-College Bus Management & Live Tracking Platform
 
-A centralized, production-ready college bus transit and live GPS tracking web application built for students, drivers, and institutional transport administrators.
-
----
-
-## 🚀 Key Features
-
-### 🎓 1. Student Portal
-- **Real-Time Map Tracking**: Live moving bus marker with accurate heading rotation, current speed, and road polylines.
-- **Dynamic ETA Predictions**: Instant arrival calculations for the student's designated pick-up stop.
-- **Route Timeline**: Step-by-step checklist of upcoming and passed stops with landmarks and coordinates.
-- **Driver Info**: In-charge operator name, photo avatar, rating, and quick one-tap direct calling.
-- **Digital Bus Pass**: Interactive pass card showing verified student enrollment, bus allocation, and roll number.
-- **Attendance Records**: Historical log of student boarding check-ins.
-- **Transit Notifications**: Instant alerts for route delays, vehicle changes, and college transit announcements.
-
-### 🚌 2. Driver Console
-- **Start / Complete Journeys**: Easily start morning pickup, evening drop, or special transit trips with collision prevention.
-- **Live Location Streaming**:
-  - **Browser Geolocation API**: Continuous GPS tracking directly from the driver's device.
-  - **Demo Route Simulation Mode**: Integrated interactive test simulation with variable speed (1x, 2x, 5x) for testing without physical driving.
-- **Real-Time Delay Reporting**: Broadcast estimated delay minutes with custom reasons and optional automatic Email and SMS dispatch.
-- **Emergency SOS Dispatch**: High-priority alert that immediately flashes audio-visual alarms on the administrator monitoring dashboard.
-- **Passenger Manifest**: Real-time roster of registered student passengers for each scheduled stop.
-
-### ⚡ 3. Administrator Operations Command Center
-- **Live Fleet Monitoring**: Master interactive map displaying all operational buses simultaneously with live status indicators.
-- **Student Management**: Full CRUD operations, roll number assignment, bus/stop allocation, and CSV export.
-- **Driver Management**: Driver registration, license verification, experience tracking, and bus assignment.
-- **Bus Fleet Inventory**: Vehicle registration, seating capacity, model, and active driver allocation.
-- **Route Builder & Stop Sequencer**: Interactive route creator with ordered stops, distance estimation, and waypoints.
-- **Trip Audit & Dispatch**: Remote start, cancellation, and audit log of completed journeys.
-- **Attendance & Manifest Logs**: Daily boarding verification records with status filters and CSV export.
-- **Multi-Channel Broadcasts**: Dispatch announcements across In-App feeds (Socket.IO), Email (Nodemailer Gmail SMTP), and SMS (MSG91).
-- **Reports & Analytics**: Visual charts for daily trip volume, fleet capacity utilization, and punctuality rate.
-- **System Health Monitor**: Live diagnostic indicators for Database, Email SMTP, MSG91 SMS, and Map engines.
+A centralized, multi-college college bus transit management and live GPS tracking platform built for students, verified drivers, and institutional transport administrators.
 
 ---
 
-## 🛠️ Technology Stack
+## Key Features
+
+### 1. Multi-College Architecture
+- **College Isolation**: Each college maintains its own administrators, drivers, buses, routes, students, trips, and attendance logs.
+- **Shared Predefined Bus Stops**: Colleges can reuse shared predefined stops created by other colleges without duplicating stop records or transferring ownership.
+- **Vasavi College Preservation**: All 11 official Vasavi College of Engineering (VCE) routes (`BUS 11` through `BUS 20`, including `BUS 15A`) and Hyderabad bus stops are preserved and associated with Vasavi College.
+- **Searchable College Selection**: Dynamic searchable college dropdowns across registration, student bus search, driver registration, and superadmin dashboards.
+
+### 2. Student Portal & Authentication
+- **Student Registration + Email OTP**: Full name, email address, mobile number, college selection, strong password validation, and 6-digit email OTP verification with expiration, resend cooldown, and rate limiting.
+- **Google Sign-In & Sign-Up**: "Continue with Google" / "Sign in with Google" backed by Google Identity Services and backend `google-auth-library` token verification.
+- **OTP Password Reset**: Forgot Password flow with email OTP verification, password strength rules, OTP invalidation after reset, and session invalidation across existing tokens.
+- **Cross-College Bus Search & Live Tracking**: Students can select any college with a searchable dropdown, load all buses of that college, filter by route, bus number, or bus stop, inspect ordered stops, and track live GPS telemetry.
+
+### 3. Driver Onboarding & Console
+- **Driver Access Request Workflow**: Drivers submit registration details (full name, email, mobile, driving licence number & details, address, college selection, password) with initial `PENDING` status.
+- **Admin Approval / Rejection**: College administrators review requests, approve or reject with reason, and automatically notify drivers by email and in-app notifications.
+- **Live GPS Telemetry**: Start/complete trips, stream live coordinates via Socket.IO, report delays (with optional Email/SMS alerts), and dispatch SOS alerts.
+
+### 4. Administrator Command Center
+- **Backend-Only Admin Provisioning**: Administrators are provisioned exclusively via backend script (`server/scripts/createAdmin.js`) and scoped to their assigned college.
+- **Interactive Map Stop Picker**: Search locations (Google Places when configured, or OpenStreetMap/Nominatim), auto-pan & zoom, place draggable marker, adjust coordinates manually, and auto-fill address via reverse geocoding.
+- **Road-Snapped Route Builder**: Build ordered stop sequences using shared predefined stops or newly created map stops with OSRM / Google Directions road geometry calculation.
+
+---
+
+## Technology Stack
 
 | Layer | Technologies |
 |---|---|
-| **Frontend** | React 18, Vite 6, Tailwind CSS, React Router v6, Axios, Lucide React, Leaflet & OpenStreetMap |
-| **Backend** | Node.js, Express.js, Socket.IO, Mongoose, JWT, bcryptjs |
-| **Database** | MongoDB Atlas (with automatic zero-config In-Memory MongoDB fallback) |
-| **External Integrations** | Google Maps JavaScript API (with active Leaflet fallback), MSG91 SMS Gateway, Nodemailer Gmail SMTP |
+| **Frontend** | React 18, Vite 6, Tailwind CSS, React Router v6, Axios, Lucide React, Leaflet & OpenStreetMap (with optional Google Maps JS API) |
+| **Backend** | Node.js, Express.js, Socket.IO, Mongoose, JWT, bcryptjs, google-auth-library |
+| **Database** | MongoDB Atlas (with automatic In-Memory MongoDB fallback) |
+| **Integrations** | Google OAuth 2.0, Nodemailer (Gmail SMTP), MSG91 SMS Gateway, Google Maps / OSRM + Nominatim |
 
 ---
 
-## 🎨 UI/UX Design System
-
-- **Primary Color**: Navy Blue (`#142D4E`)
-- **Secondary Color**: Royal Blue (`#2563EB`)
-- **Accent Color**: Teal (`#0D9488`)
-- **Background**: Soft Off-White (`#F8FAFC`)
-- **Cards**: Pure White (`#FFFFFF`)
-- **Main Text**: Dark Slate (`#1E293B`)
-- **Secondary Text**: Slate Grey (`#64748B`)
-- **Borders**: Light Grey (`#E2E8F0`)
-
----
-
-## 📋 Default Demo Accounts
-
-The system automatically populates realistic test data if the database is initially empty:
-
-| Role | Email | Password | Assigned Vehicle / Stop |
-|---|---|---|---|
-| **Administrator** | `admin@campusbus.edu` | `Admin@123` | Full Fleet Management Access |
-| **Driver (Rajesh Kumar)** | `driver@campusbus.edu` | `Driver@123` | Bus `BUS-01` (Active Trip) |
-| **Driver (Suresh Singh)** | `suresh.driver@campusbus.edu` | `Driver@123` | Bus `BUS-02` |
-| **Student (Aarav Sharma)** | `student@campusbus.edu` | `Student@123` | Bus `BUS-01` / Stop: HSR Layout Sector 2 |
-| **Student (Priya Nair)** | `priya.nair@campusbus.edu` | `Student@123` | Bus `BUS-01` / Stop: Koramangala |
-| **Super Admin** | Configured via `.env` | Configured via `.env` | Master Superadmin Access |
-
----
-
-## ⚙️ Quick Start Installation
+## Quick Start Installation
 
 ### Prerequisites
 - Node.js (v18+ recommended)
-- npm or yarn
+- MongoDB Atlas URI (or local MongoDB)
 
-### 1. Clone or Open Project
-```bash
-cd campusbus
+### 1. Environment Configuration
+Copy `.env.example` to `server/.env` and configure the environment variables:
+
+```env
+MONGODB_URI=your_mongodb_connection_string
+JWT_SECRET=your_secure_jwt_secret
+PORT=5000
+
+EMAIL_USER=your_gmail_address
+EMAIL_APP_PASSWORD=your_gmail_app_password
+
+MSG91_AUTH_KEY=your_msg91_auth_key
+MSG91_SENDER_ID=BUSMATE
+
+GOOGLE_CLIENT_ID=your_google_oauth_client_id
+GOOGLE_CLIENT_SECRET=your_google_oauth_client_secret
+
+OTP_EXPIRY_MINUTES=10
+OTP_RESEND_COOLDOWN_SECONDS=60
+
+# Optional Google Maps API key (falls back cleanly to Leaflet + OpenStreetMap + Nominatim if omitted)
+GOOGLE_MAPS_API_KEY=your_google_maps_api_key
 ```
 
-### 2. Environment Configuration
-Copy `.env.example` to `server/.env`:
-```bash
-cp .env.example server/.env
-```
-Edit `server/.env` with your desired configuration:
-- `MONGODB_URI`: MongoDB Atlas connection string (if left empty or invalid, the backend automatically uses In-Memory MongoDB for local testing).
-- `JWT_SECRET`: Any secure random secret string.
-- `EMAIL_USER` & `EMAIL_APP_PASSWORD`: Gmail App Password for sending real emails.
-- `MSG91_AUTH_KEY` & `MSG91_SENDER_ID`: MSG91 credentials for sending transactional SMS.
-- `GOOGLE_MAPS_API_KEY`: Google Maps JavaScript API key (if omitted, Leaflet + OpenStreetMap runs automatically).
+> **Security Note**: Never commit `.env` or `server/.env` files to version control, and never expose `EMAIL_APP_PASSWORD`, `MSG91_AUTH_KEY`, `JWT_SECRET`, or `GOOGLE_CLIENT_SECRET` in frontend code.
 
-### 3. Install Dependencies
+### 2. Install Dependencies
 ```bash
-# Install Server Dependencies
+cd server && npm install
+cd ../client && npm install
+```
+
+### 3. Provision a College Administrator (Backend Only)
+```bash
 cd server
-npm install
-
-# Install Client Dependencies
-cd ../client
-npm install
+node scripts/createAdmin.js --name="Admin Name" --email="admin@college.edu" --password="Strong@Password1" --college="College Name" --mobile="+919848000000"
 ```
 
 ### 4. Run Application
 ```bash
-# Start Backend Server (runs on http://localhost:5000)
+# Terminal 1: Backend Server (http://localhost:5000)
 cd server
 npm start
 
-# In a separate terminal, start Frontend (runs on http://localhost:5173)
+# Terminal 2: Frontend Dev Server (http://localhost:5173)
 cd client
 npm run dev
 ```
 
-Open `http://localhost:5173` in your browser. Use the 1-click demo login buttons to instantly test any role.
-
 ---
 
-## 📡 REST API Documentation
+## Core REST API Endpoints
 
 ### Authentication (`/api/auth`)
-- `POST /api/auth/login`: Authenticate and receive JWT token.
-- `GET /api/auth/me`: Fetch authenticated user profile and transit details.
-- `POST /api/auth/change-password`: Update password securely with bcrypt.
-- `POST /api/auth/forgot-password`: Request password reset token.
-- `POST /api/auth/reset-password`: Reset password using token.
+- `GET /api/auth/config` – Public Google OAuth / Maps availability config (no secrets)
+- `POST /api/auth/register/student` – Register student & send email OTP
+- `POST /api/auth/verify-otp` – Verify student registration OTP & activate account
+- `POST /api/auth/resend-otp` – Resend OTP with cooldown & rate limit
+- `POST /api/auth/login` – Email/password login
+- `POST /api/auth/google` – Google ID token verification & login/registration
+- `POST /api/auth/forgot-password` – Send password reset OTP
+- `POST /api/auth/verify-reset-otp` – Verify password reset OTP
+- `POST /api/auth/reset-password` – Update password after OTP verification & invalidate old sessions
+- `POST /api/auth/change-password` – Authenticated password update
+- `GET /api/auth/me` – Current authenticated user profile
 
-### Vehicle Fleet (`/api/buses`)
-- `GET /api/buses`: List all buses with drivers, routes, and live locations.
-- `GET /api/buses/:id`: Detailed bus information and assigned student passengers.
-- `GET /api/buses/:id/location`: Latest real-time coordinates, speed, and heading.
-- `POST /api/buses`: Register new bus (Admin only).
-- `PUT /api/buses/:id`: Update bus properties or reassign driver (Admin only).
-- `DELETE /api/buses/:id`: Remove bus (Admin only).
+### Colleges (`/api/colleges`)
+- `GET /api/colleges` – List active approved colleges (supports `?search=...`)
+- `GET /api/colleges/:id` – Get college summary
+- `POST /api/colleges` – Create college (`superadmin` only)
+- `PUT /api/colleges/:id` – Update college details (`admin` of college or `superadmin`)
 
-### Routes & Stops (`/api/routes`, `/api/stops`)
-- `GET /api/routes`: List all transit routes with populated stops.
-- `POST /api/routes`: Create route with ordered waypoints.
-- `GET /api/stops`: List all geographic stop points with coordinates.
-- `POST /api/stops`: Create new stop point.
+### Drivers & Requests (`/api/drivers`)
+- `POST /api/drivers/register` – Public driver registration & access request (`PENDING`)
+- `GET /api/drivers/requests` – List access requests (college-scoped for admins)
+- `POST /api/drivers/requests/:id/approve` – Approve driver request & notify by email
+- `POST /api/drivers/requests/:id/reject` – Reject driver request & notify by email
+- `GET /api/drivers/me/dashboard` – Driver dashboard data
 
-### Real-Time Trips (`/api/trips`)
-- `POST /api/trips/start`: Driver starts journey (Morning pickup, Evening drop).
-- `POST /api/trips/:id/location`: Send GPS coordinate update and calculate upcoming stop ETA.
-- `POST /api/trips/:id/delay`: Report transit delay with minutes and reason.
-- `POST /api/trips/:id/emergency`: Trigger urgent SOS alert.
-- `POST /api/trips/:id/complete`: Complete and archive active journey.
-- `GET /api/trips/active`: Fetch all vehicles currently in transit.
-- `GET /api/trips/history`: Paginated history of completed journeys.
-
-### Attendance & Boarding (`/api/attendance`)
-- `GET /api/attendance/my`: Student view their personal boarding attendance.
-- `GET /api/attendance/daily`: Admin/Driver view daily manifest for any vehicle.
-- `POST /api/attendance`: Record student boarding check-in.
-
-### Notifications & Analytics (`/api/notifications`, `/api/analytics`)
-- `GET /api/notifications`: Fetch user-specific notifications.
-- `POST /api/notifications/broadcast`: Dispatch announcement via In-App, Email, and SMS.
-- `GET /api/analytics/dashboard`: Operational statistics and 7-day trip volume chart data.
-- `GET /api/analytics/system-health`: Live external service status diagnostics.
-
----
-
-## 🔌 Real-Time Socket.IO Events
-
-| Event Name | Direction | Payload Description |
-|---|---|---|
-| `join_bus` | Client -> Server | Bus ID to subscribe to live updates. |
-| `leave_bus` | Client -> Server | Bus ID to unsubscribe. |
-| `driver_location_update` | Client -> Server | Real-time GPS: `{ tripId, busId, latitude, longitude, speed, heading }`. |
-| `bus_location_update` | Server -> Client | Broadcasted to `bus_{id}` and admin room with latest coordinates and ETA. |
-| `bus_approaching_stop` | Server -> Client | Triggered when bus is within 500m of the upcoming stop. |
-| `trip_started` | Server -> Client | Broadcasted when driver commences route journey. |
-| `trip_delayed` | Server -> Client | Broadcasted when driver logs traffic or weather delay. |
-| `emergency_alert` | Server -> Client | High-priority SOS event broadcasted to dispatch room. |
-| `trip_completed` | Server -> Client | Triggered when driver concludes trip. |
-
----
-
-## 🚢 Production Deployment Instructions
-
-1. **Backend**:
-   - Set `NODE_ENV=production`.
-   - Configure persistent `MONGODB_URI` from MongoDB Atlas.
-   - Deploy on any Node.js hosting platform (AWS EC2, Render, Railway, DigitalOcean).
-2. **Frontend**:
-   - Run `npm run build` inside `client/`.
-   - The compiled static production bundle will be generated in `client/dist`.
-   - Serve static assets via Nginx, Vercel, Netlify, or Express static middleware.
+### Buses, Routes & Shared Stops (`/api/buses`, `/api/routes`, `/api/stops`)
+- `GET /api/buses` – List/search buses (`?collegeId=...&routeId=...&stopId=...&busNumber=...&search=...`)
+- `GET /api/routes` – List/search routes (`?collegeId=...&q=...`)
+- `GET /api/stops` – List shared predefined stops
+- `GET /api/stops/geocode` & `GET /api/stops/reverse-geocode` – Search & reverse-geocode map locations

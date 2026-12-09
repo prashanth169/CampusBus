@@ -1,15 +1,29 @@
 import React, { useState, useEffect } from 'react';
-import { tripAPI, busAPI, routeAPI } from '../../services/api';
+import { tripAPI, busAPI, routeAPI, collegeAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
+import { useAuth } from '../../context/AuthContext';
 import UniversalMap from '../../components/UniversalMap';
+import SearchableSelect from '../../components/SearchableSelect';
 import { Navigation, Bus, RefreshCw, Layers, Wifi, WifiOff, Clock } from 'lucide-react';
 
 export default function LiveFleetMonitoring() {
+  const { isSuperAdmin, user } = useAuth();
+  const [colleges, setColleges] = useState([]);
+  const [selectedCollegeId, setSelectedCollegeId] = useState('');
+
   const [buses, setBuses] = useState([]);
   const [routes, setRoutes] = useState([]);
   const [activeTrips, setActiveTrips] = useState([]);
-  const [selectedBusId, setSelectedBusId] = useState('ALL'); // 'ALL' shows all buses + all routes on one map
+  const [selectedBusId, setSelectedBusId] = useState('ALL');
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (isSuperAdmin) {
+      collegeAPI.getAll().then((res) => {
+        if (res.data?.success) setColleges(res.data.colleges || []);
+      });
+    }
+  }, [isSuperAdmin]);
 
   useEffect(() => {
     fetchFleet();
@@ -51,18 +65,19 @@ export default function LiveFleetMonitoring() {
       socket.off('trip_completed', fetchFleet);
       clearInterval(poll);
     };
-  }, []);
+  }, [selectedCollegeId]);
 
   const fetchFleet = async () => {
     try {
+      const params = isSuperAdmin && selectedCollegeId ? { collegeId: selectedCollegeId } : {};
       const [busRes, routeRes, tripRes] = await Promise.all([
-        busAPI.getAll(),
-        routeAPI.getAll(),
-        tripAPI.getActive(),
+        busAPI.getAll(params),
+        routeAPI.getAll(params),
+        tripAPI.getActive(params),
       ]);
-      if (busRes.data.success) setBuses(busRes.data.buses);
-      if (routeRes.data.success) setRoutes(routeRes.data.routes);
-      if (tripRes.data.success) setActiveTrips(tripRes.data.trips);
+      if (busRes.data.success) setBuses(busRes.data.buses || []);
+      if (routeRes.data.success) setRoutes(routeRes.data.routes || []);
+      if (tripRes.data.success) setActiveTrips(tripRes.data.trips || []);
     } catch (e) {
       console.warn(e);
     } finally {
@@ -87,19 +102,33 @@ export default function LiveFleetMonitoring() {
 
   return (
     <div className="space-y-4">
-      {/* Header */}
       <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-lg sm:text-xl font-bold text-campus-navy flex items-center gap-2">
             <Navigation className="w-5 h-5 text-campus-royal" />
-            VCE Hyderabad Live Fleet Monitor
+            {isSuperAdmin ? 'Multi-College Live Fleet Monitor' : `${user?.collegeName || 'College'} Live Fleet Monitor`}
           </h1>
           <p className="text-xs text-campus-muted mt-0.5">
-            Monitor all {buses.length} college buses, GPS connectivity, and real-time road positions on one map.
+            Monitor all {buses.length} buses, GPS connectivity, and real-time road positions on one map.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isSuperAdmin && (
+            <div className="w-56">
+              <SearchableSelect
+                options={colleges}
+                value={selectedCollegeId}
+                onChange={(val) => {
+                  setSelectedCollegeId(val);
+                  setSelectedBusId('ALL');
+                }}
+                allowClear
+                clearLabel="All Colleges"
+                placeholder="Filter College..."
+              />
+            </div>
+          )}
           <span className="px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-xs font-bold flex items-center gap-1.5">
             <Wifi className="w-3.5 h-3.5" />
             {onlineBusesCount} GPS Online
@@ -118,9 +147,7 @@ export default function LiveFleetMonitoring() {
         </div>
       </div>
 
-      {/* Main Map & Fleet List Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
-        {/* Bus List Sidebar */}
         <div className="bg-white p-4 rounded-2xl border border-campus-border shadow-soft flex flex-col max-h-[340px] lg:h-[600px]">
           <button
             type="button"
@@ -200,7 +227,6 @@ export default function LiveFleetMonitoring() {
           </div>
         </div>
 
-        {/* Right Map View */}
         <div className="lg:col-span-3 bg-white p-4 rounded-2xl border border-campus-border shadow-soft flex flex-col">
           {selectedBusId === 'ALL' ? (
             <UniversalMap

@@ -1,6 +1,7 @@
 const Attendance = require('../models/Attendance');
 const Student = require('../models/Student');
 const Bus = require('../models/Bus');
+const { resolveAdminCollegeScope } = require('../middleware/auth');
 
 /**
  * Record student attendance (boarding or arrival)
@@ -17,12 +18,14 @@ exports.recordAttendance = async (req, res) => {
       });
     }
 
+    const bus = await Bus.findById(busId).select('collegeId');
+    const collegeId = bus?.collegeId || req.user.collegeId || null;
     const todayDate = new Date().toISOString().split('T')[0];
 
-    // Upsert attendance for today
     const record = await Attendance.findOneAndUpdate(
       { student: studentId, date: todayDate, type },
       {
+        collegeId,
         student: studentId,
         bus: busId,
         trip: tripId || null,
@@ -84,13 +87,23 @@ exports.getMyAttendance = async (req, res) => {
 };
 
 /**
- * Get daily attendance for admin or driver
+ * Get daily attendance for admin or driver (college-scoped for admins)
  * GET /api/attendance/daily
  */
 exports.getDailyAttendance = async (req, res) => {
   try {
-    const { busId, date = new Date().toISOString().split('T')[0] } = req.query;
+    const { busId, date = new Date().toISOString().split('T')[0], collegeId: qCollegeId } = req.query;
     const query = { date };
+
+    if (req.user.role === 'admin') {
+      const scopeCollegeId = resolveAdminCollegeScope(req);
+      if (!scopeCollegeId) {
+        return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
+      }
+      query.collegeId = scopeCollegeId;
+    } else if (req.user.role === 'superadmin' && qCollegeId) {
+      query.collegeId = qCollegeId;
+    }
 
     if (busId) {
       query.bus = busId;

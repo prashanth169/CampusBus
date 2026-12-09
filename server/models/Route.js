@@ -31,6 +31,12 @@ const pointSchema = new mongoose.Schema(
 
 const routeSchema = new mongoose.Schema(
   {
+    collegeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'College',
+      default: null,
+      index: true,
+    },
     academicYear: {
       type: String,
       default: '2026–27',
@@ -46,13 +52,11 @@ const routeSchema = new mongoose.Schema(
       type: String,
       required: [true, 'Route name is required'],
       trim: true,
-      unique: true,
     },
     code: {
       type: String,
       required: [true, 'Route code is required'],
       trim: true,
-      unique: true,
       uppercase: true,
     },
     startingLocation: {
@@ -63,7 +67,7 @@ const routeSchema = new mongoose.Schema(
     destination: {
       type: String,
       trim: true,
-      default: 'Vasavi College of Engineering (VCE), Ibrahimbagh, Hyderabad',
+      default: '',
     },
     morningPickupTime: {
       type: String,
@@ -132,5 +136,7 @@ const routeSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+routeSchema.index({ collegeId: 1, code: 1 }, { unique: true, partialFilterExpression: { code: { $type: 'string' } } });
 
 module.exports = mongoose.model('Route', routeSchema);

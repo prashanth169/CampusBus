@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { analyticsAPI, notificationAPI } from '../../services/api';
+import { analyticsAPI, collegeAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
+import { useAuth } from '../../context/AuthContext';
+import SearchableSelect from '../../components/SearchableSelect';
 import { Link } from 'react-router-dom';
 import {
   Users,
@@ -9,19 +11,28 @@ import {
   Navigation,
   CalendarCheck,
   AlertTriangle,
-  Clock,
   ArrowRight,
-  TrendingUp,
   Radio,
   Send,
-  Plus,
 } from 'lucide-react';
 
 export default function AdminDashboard() {
+  const { isSuperAdmin, user } = useAuth();
+  const [colleges, setColleges] = useState([]);
+  const [selectedCollegeId, setSelectedCollegeId] = useState('');
+
   const [stats, setStats] = useState(null);
   const [charts, setCharts] = useState(null);
   const [loading, setLoading] = useState(true);
   const [sosAlert, setSosAlert] = useState(null);
+
+  useEffect(() => {
+    if (isSuperAdmin) {
+      collegeAPI.getAll().then((res) => {
+        if (res.data?.success) setColleges(res.data.colleges || []);
+      });
+    }
+  }, [isSuperAdmin]);
 
   useEffect(() => {
     fetchStats();
@@ -43,11 +54,12 @@ export default function AdminDashboard() {
       socket.off('fleet_update', handleFleetUpdate);
       socket.off('emergency_alert', handleEmergency);
     };
-  }, []);
+  }, [selectedCollegeId]);
 
   const fetchStats = async () => {
     try {
-      const res = await analyticsAPI.getDashboardStats();
+      const params = isSuperAdmin && selectedCollegeId ? { collegeId: selectedCollegeId } : {};
+      const res = await analyticsAPI.getDashboardStats(params);
       if (res.data.success) {
         setStats(res.data.stats);
         setCharts(res.data.charts);
@@ -69,38 +81,51 @@ export default function AdminDashboard() {
 
   const kpis = [
     { label: 'Total Students', value: stats?.totalStudents || 0, icon: Users, color: 'text-campus-royal', bg: 'bg-blue-50' },
-    { label: 'Total Drivers', value: stats?.totalDrivers || 0, icon: ShieldCheck, color: 'text-campus-teal', bg: 'bg-teal-50' },
+    { label: 'Approved Drivers', value: stats?.totalDrivers || 0, icon: ShieldCheck, color: 'text-campus-teal', bg: 'bg-teal-50' },
     { label: 'Active Buses', value: `${stats?.activeBuses || 0} / ${stats?.totalBuses || 0}`, icon: Bus, color: 'text-indigo-600', bg: 'bg-indigo-50' },
     { label: 'Ongoing Trips', value: stats?.ongoingTrips || 0, icon: Radio, color: 'text-emerald-600', bg: 'bg-emerald-50' },
     { label: 'Today Attendance', value: `${stats?.attendancePercentage || 0}%`, icon: CalendarCheck, color: 'text-purple-600', bg: 'bg-purple-50' },
-    { label: 'Delayed Vehicles', value: stats?.delayedBuses || 0, icon: AlertTriangle, color: 'text-amber-600', bg: 'bg-amber-50' },
+    { label: 'Pending Driver Req.', value: stats?.pendingDriverRequests || 0, icon: AlertTriangle, color: 'text-amber-600', bg: 'bg-amber-50' },
   ];
 
   const weeklyTrips = charts?.weeklyTrips || [];
-  const maxWeekly = Math.max(...weeklyTrips.map((w) => w.trips || 1), 10);
+  const maxWeekly = Math.max(...weeklyTrips.map((w) => w.trips || 0), 1);
 
   return (
     <div className="space-y-6">
-      {/* Top Welcome & Quick Actions */}
       <div className="bg-white p-6 rounded-2xl border border-campus-border shadow-soft flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-campus-navy">Transit Fleet Overview</h1>
+          <h1 className="text-xl sm:text-2xl font-bold text-campus-navy">
+            {isSuperAdmin ? 'Platform Transit Overview' : `${user?.collegeName || 'College'} Fleet Overview`}
+          </h1>
           <p className="text-xs text-campus-muted mt-1">
             Real-time telemetry, operations monitoring, and institutional transportation logistics.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+          {isSuperAdmin && (
+            <div className="w-full sm:w-60">
+              <SearchableSelect
+                options={colleges}
+                value={selectedCollegeId}
+                onChange={setSelectedCollegeId}
+                allowClear
+                clearLabel="All Colleges"
+                placeholder="Filter College..."
+              />
+            </div>
+          )}
           <Link
             to="/admin/fleet"
-            className="px-4 py-2 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white text-xs font-bold transition shadow-sm flex items-center gap-1.5"
+            className="px-4 py-2.5 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white text-xs font-bold transition shadow-sm flex items-center gap-1.5"
           >
             <Navigation className="w-4 h-4" />
             Live Fleet Monitor
           </Link>
           <Link
             to="/admin/notifications"
-            className="px-4 py-2 rounded-xl bg-campus-navy hover:bg-slate-800 text-white text-xs font-bold transition shadow-sm flex items-center gap-1.5"
+            className="px-4 py-2.5 rounded-xl bg-campus-navy hover:bg-slate-800 text-white text-xs font-bold transition shadow-sm flex items-center gap-1.5"
           >
             <Send className="w-4 h-4" />
             Broadcast Alert
@@ -108,9 +133,25 @@ export default function AdminDashboard() {
         </div>
       </div>
 
-      {/* Emergency SOS Banner if triggered */}
+      {stats?.pendingDriverRequests > 0 && (
+        <div className="bg-amber-50 border border-amber-200 text-amber-900 p-4 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5 font-medium">
+            <ShieldCheck className="w-5 h-5 text-amber-600 shrink-0" />
+            <span>
+              You have <strong>{stats.pendingDriverRequests}</strong> pending driver registration request(s) awaiting approval.
+            </span>
+          </div>
+          <Link
+            to="/admin/drivers"
+            className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0"
+          >
+            Review Driver Requests
+          </Link>
+        </div>
+      )}
+
       {sosAlert && (
-        <div className="bg-rose-50 border-2 border-rose-500 text-rose-900 p-4 rounded-2xl flex items-center justify-between gap-4 animate-bounce">
+        <div className="bg-rose-50 border-2 border-rose-500 text-rose-900 p-4 rounded-2xl flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-xl bg-rose-600 text-white">
               <AlertTriangle className="w-5 h-5" />
@@ -129,7 +170,6 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* KPI Cards Grid */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
         {kpis.map((kpi, idx) => {
           const Icon = kpi.icon;
@@ -147,31 +187,31 @@ export default function AdminDashboard() {
         })}
       </div>
 
-      {/* Analytics Charts & Fleet Distribution */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Weekly Trips Bar Chart */}
         <div className="lg:col-span-2 bg-white p-6 rounded-2xl border border-campus-border shadow-soft">
           <div className="flex items-center justify-between mb-4">
             <div>
               <h2 className="text-sm font-bold text-campus-navy">Daily Trip Volume (Last 7 Days)</h2>
-              <p className="text-[11px] text-campus-muted">Transit journeys conducted across all routes</p>
+              <p className="text-[11px] text-campus-muted">Recorded transit journeys from the database</p>
             </div>
             <span className="text-xs font-semibold text-campus-teal bg-teal-50 px-2.5 py-1 rounded-lg border border-teal-200">
-              Punctuality: 96%
+              Punctuality: {stats?.punctualityRate ?? 100}%
             </span>
           </div>
 
           <div className="h-52 flex items-end justify-between gap-2 pt-6 pb-2 border-b border-campus-border">
             {weeklyTrips.map((item, idx) => {
-              const heightPercent = Math.round((item.trips / maxWeekly) * 100);
+              const heightPercent = item.trips > 0 ? Math.round((item.trips / maxWeekly) * 100) : 6;
               return (
                 <div key={idx} className="flex-1 flex flex-col items-center gap-2 h-full justify-end group">
-                  <div className="text-[10px] font-bold text-campus-muted opacity-0 group-hover:opacity-100 transition">
+                  <div className="text-[10px] font-bold text-campus-muted">
                     {item.trips}
                   </div>
                   <div
-                    style={{ height: `${Math.max(12, heightPercent)}%` }}
-                    className="w-full max-w-[36px] bg-campus-royal hover:bg-campus-navy transition-all rounded-t-lg shadow-xs"
+                    style={{ height: `${Math.max(6, heightPercent)}%` }}
+                    className={`w-full max-w-[36px] transition-all rounded-t-lg shadow-xs ${
+                      item.trips > 0 ? 'bg-campus-royal hover:bg-campus-navy' : 'bg-slate-200'
+                    }`}
                   ></div>
                   <span className="text-[10px] font-semibold text-slate-500 uppercase">{item.day}</span>
                 </div>
@@ -180,7 +220,6 @@ export default function AdminDashboard() {
           </div>
         </div>
 
-        {/* Fleet Status Breakdown */}
         <div className="bg-white p-6 rounded-2xl border border-campus-border shadow-soft flex flex-col justify-between">
           <div>
             <h2 className="text-sm font-bold text-campus-navy mb-1">Fleet Operational Status</h2>
@@ -230,7 +269,6 @@ export default function AdminDashboard() {
         </div>
       </div>
 
-      {/* Quick Navigation Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <Link
           to="/admin/students"
@@ -253,12 +291,12 @@ export default function AdminDashboard() {
         >
           <div className="flex items-center justify-between mb-2">
             <h3 className="font-bold text-sm text-campus-navy group-hover:text-campus-royal transition">
-              Driver Registry
+              Driver Registry & Approvals
             </h3>
             <ShieldCheck className="w-4 h-4 text-campus-muted" />
           </div>
           <p className="text-xs text-campus-muted">
-            Assign vehicles, audit driving licenses, and view on-duty metrics.
+            Approve driver access requests, audit licenses, and assign vehicles.
           </p>
         </Link>
 
@@ -273,7 +311,7 @@ export default function AdminDashboard() {
             <Navigation className="w-4 h-4 text-campus-muted" />
           </div>
           <p className="text-xs text-campus-muted">
-            Configure stops, map waypoints, and set arrival timings.
+            Configure routes using shared stops and road-snapped navigation.
           </p>
         </Link>
 

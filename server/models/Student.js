@@ -8,22 +8,29 @@ const studentSchema = new mongoose.Schema(
       required: true,
       unique: true,
     },
+    collegeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'College',
+      default: null,
+      index: true,
+    },
     rollNumber: {
       type: String,
-      required: [true, 'Roll number is required'],
       unique: true,
       trim: true,
       uppercase: true,
+      default: () =>
+        `CBM-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`,
     },
     department: {
       type: String,
       trim: true,
-      default: 'Computer Science & Engineering',
+      default: 'General',
     },
     year: {
       type: String,
       trim: true,
-      default: '3rd Year',
+      default: '1st Year',
     },
     assignedBus: {
       type: mongoose.Schema.Types.ObjectId,

@@ -2,6 +2,12 @@ const mongoose = require('mongoose');
 
 const notificationSchema = new mongoose.Schema(
   {
+    collegeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'College',
+      default: null,
+      index: true,
+    },
     title: {
       type: String,
       required: true,
@@ -22,6 +28,8 @@ const notificationSchema = new mongoose.Schema(
         'route_change',
         'announcement',
         'approaching_stop',
+        'driver_request',
+        'driver_approval',
       ],
       default: 'announcement',
       index: true,

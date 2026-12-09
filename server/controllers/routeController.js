@@ -1,35 +1,61 @@
 const Route = require('../models/Route');
+const RouteStop = require('../models/RouteStop');
 const Stop = require('../models/Stop');
 const Bus = require('../models/Bus');
 const Student = require('../models/Student');
+const College = require('../models/College');
 const { calculateRoadRoute } = require('../services/routingService');
+const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
+
+async function syncRouteStops(routeId, collegeId, stopsPayload) {
+  await RouteStop.deleteMany({ route: routeId });
+  if (!Array.isArray(stopsPayload) || stopsPayload.length === 0) return;
+
+  const docs = stopsPayload.map((item, idx) => ({
+    route: routeId,
+    stop: item.stop?._id || item.stop,
+    collegeId: collegeId || null,
+    order: item.order || idx + 1,
+    scheduledTimeOffsetMinutes: item.scheduledTimeOffsetMinutes || 0,
+  }));
+  await RouteStop.insertMany(docs);
+}
 
 /**
- * Get all routes with optional comprehensive search (busNumber, start, stop, destination, area)
- * GET /api/routes?q=...
+ * Get all routes (admins scoped to their college; students/superadmins can filter by collegeId)
+ * GET /api/routes?q=...&collegeId=...
  */
 exports.getAllRoutes = async (req, res) => {
   try {
-    const { q, busNumber, stop: stopQuery, area } = req.query;
+    const { q, busNumber, stop: stopQuery, area, collegeId: qCollegeId } = req.query;
+    const query = {};
 
-    let routes = await Route.find()
+    if (req.user?.role === 'admin') {
+      const scopeCollegeId = resolveAdminCollegeScope(req);
+      if (!scopeCollegeId) {
+        return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
+      }
+      query.collegeId = scopeCollegeId;
+    } else if (qCollegeId) {
+      query.collegeId = qCollegeId;
+    }
+
+    let routes = await Route.find(query)
+      .populate('collegeId', 'collegeName code location')
       .populate('stops.stop')
       .lean();
 
-    // Sort routes naturally by bus number (BUS 11, BUS 12, ..., BUS 15, BUS 15A, BUS 16, ..., BUS 20)
     routes.sort((a, b) => {
-      const codeA = (a.busNumber || a.code || a.name).replace(/BUS\s*/i, '');
-      const codeB = (b.busNumber || b.code || b.name).replace(/BUS\s*/i, '');
+      const codeA = (a.busNumber || a.code || a.name || '').replace(/BUS\s*/i, '');
+      const codeB = (b.busNumber || b.code || b.name || '').replace(/BUS\s*/i, '');
       return codeA.localeCompare(codeB, undefined, { numeric: true, sensitivity: 'base' });
     });
 
-    // Ensure stops are sorted in exact sequence order
     routes = routes.map((r) => ({
       ...r,
       stops: (r.stops || []).slice().sort((a, b) => a.order - b.order),
     }));
 
-    // General query search across bus number, route name, starting point, destination, stops, and areas
     if (q && q.trim()) {
       const term = q.trim().toLowerCase();
       routes = routes.filter((r) => {
@@ -37,12 +63,13 @@ exports.getAllRoutes = async (req, res) => {
           (r.busNumber && r.busNumber.toLowerCase().includes(term)) ||
           (r.code && r.code.toLowerCase().includes(term)) ||
           (r.name && r.name.toLowerCase().includes(term)) ||
+          (r.collegeId?.collegeName && r.collegeId.collegeName.toLowerCase().includes(term)) ||
           (r.startingLocation && r.startingLocation.toLowerCase().includes(term)) ||
           (r.destination && r.destination.toLowerCase().includes(term)) ||
           (r.description && r.description.toLowerCase().includes(term));
 
         const matchesStop = (r.stops || []).some((s) => {
-          const st = s.stop;
+          const st = s.stop || s;
           if (!st) return false;
           return (
             (st.name && st.name.toLowerCase().includes(term)) ||
@@ -68,7 +95,7 @@ exports.getAllRoutes = async (req, res) => {
     if (stopQuery && stopQuery.trim()) {
       const sTerm = stopQuery.trim().toLowerCase();
       routes = routes.filter((r) =>
-        (r.stops || []).some((s) => s.stop?.name?.toLowerCase().includes(sTerm))
+        (r.stops || []).some((s) => (s.stop?.name || s.name || '').toLowerCase().includes(sTerm))
       );
     }
 
@@ -80,7 +107,7 @@ exports.getAllRoutes = async (req, res) => {
           (r.stops || []).some(
             (s) =>
               s.stop?.area?.toLowerCase().includes(aTerm) ||
-              s.stop?.name?.toLowerCase().includes(aTerm)
+              (s.stop?.name || s.name || '').toLowerCase().includes(aTerm)
           )
       );
     }
@@ -101,15 +128,21 @@ exports.getAllRoutes = async (req, res) => {
  */
 exports.getRouteById = async (req, res) => {
   try {
-    const route = await Route.findById(req.params.id).populate('stops.stop');
+    const route = await Route.findById(req.params.id)
+      .populate('collegeId', 'collegeName code location')
+      .populate('stops.stop');
     if (!route) {
       return res.status(404).json({ success: false, message: 'Route not found.' });
+    }
+
+    if (req.user?.role === 'admin' && !assertCollegeAccess(req, route.collegeId?._id || route.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Route belongs to another college.' });
     }
 
     route.stops.sort((a, b) => a.order - b.order);
 
     const assignedBuses = await Bus.find({ assignedRoute: route._id })
-      .populate({ path: 'assignedDriver', populate: { path: 'user', select: 'fullName mobileNumber' } });
+      .populate({ path: 'assignedDriver', populate: { path: 'user', select: 'fullName' } });
 
     const studentCount = await Student.countDocuments({ assignedRoute: route._id });
 
@@ -125,12 +158,13 @@ exports.getRouteById = async (req, res) => {
 };
 
 /**
- * Create route with road-based driving path calculation
+ * Create route with road-based driving path calculation and college association
  * POST /api/routes
  */
 exports.createRoute = async (req, res) => {
   try {
     const {
+      collegeId: bodyCollegeId,
       name,
       code,
       busNumber,
@@ -146,6 +180,11 @@ exports.createRoute = async (req, res) => {
       stops = [],
     } = req.body;
 
+    const targetCollegeId = resolveAdminCollegeScope(req, bodyCollegeId);
+    if (!targetCollegeId) {
+      return res.status(400).json({ success: false, message: 'College selection is required.' });
+    }
+
     if (!name || !code) {
       return res.status(400).json({
         success: false,
@@ -153,19 +192,33 @@ exports.createRoute = async (req, res) => {
       });
     }
 
+    const college = await College.findById(targetCollegeId);
+    if (!college) {
+      return res.status(400).json({ success: false, message: 'Invalid college selected.' });
+    }
+
+    const normalizedCode = code.toUpperCase().trim();
     const existing = await Route.findOne({
-      $or: [{ code: code.toUpperCase().trim() }, { name: name.trim() }],
+      collegeId: college._id,
+      $or: [{ code: normalizedCode }, { name: name.trim() }],
     });
 
     if (existing) {
       return res.status(400).json({
         success: false,
-        message: 'A route with this code or name already exists.',
+        message: `A route with this code or name already exists for ${college.collegeName}.`,
       });
     }
 
-    // Resolve ordered stop coordinates for road calculation
-    const orderedStopsInput = stops.slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+    const orderedStopsInput = stops
+      .slice()
+      .sort((a, b) => (a.order || 0) - (b.order || 0))
+      .map((s, idx) => ({
+        stop: s.stop?._id || s.stop,
+        order: idx + 1,
+        scheduledTimeOffsetMinutes: s.scheduledTimeOffsetMinutes || idx * 4,
+      }));
+
     const stopIds = orderedStopsInput.map((s) => s.stop);
     const stopDocs = await Stop.find({ _id: { $in: stopIds } });
     const stopMap = new Map(stopDocs.map((d) => [String(d._id), d]));
@@ -180,7 +233,7 @@ exports.createRoute = async (req, res) => {
             longitude: orderedWaypoints[0].longitude,
             address: orderedWaypoints[0].address,
           }
-        : { name: startingLocation || 'Hyderabad', latitude: 17.385, longitude: 78.4867 });
+        : { name: startingLocation || college.location || 'Hyderabad', latitude: 17.385, longitude: 78.4867 });
 
     const resolvedEndPoint =
       endPoint ||
@@ -192,9 +245,9 @@ exports.createRoute = async (req, res) => {
             address: orderedWaypoints[orderedWaypoints.length - 1].address,
           }
         : {
-            name: 'Vasavi College of Engineering (VCE)',
-            latitude: 17.3806,
-            longitude: 78.3826,
+            name: destination || college.collegeName,
+            latitude: college.latitude || 17.3806,
+            longitude: college.longitude || 78.3826,
           });
 
     let roadGeometry = [];
@@ -220,12 +273,13 @@ exports.createRoute = async (req, res) => {
     }
 
     const route = new Route({
+      collegeId: college._id,
       academicYear: academicYear || '2026–27',
-      busNumber: (busNumber || code).toUpperCase().trim(),
+      busNumber: (busNumber || normalizedCode).toUpperCase().trim(),
       name: name.trim(),
-      code: code.toUpperCase().trim(),
+      code: normalizedCode,
       startingLocation: startingLocation || resolvedStartPoint.name,
-      destination: destination || 'Vasavi College of Engineering (VCE), Ibrahimbagh, Hyderabad',
+      destination: destination || college.collegeName,
       morningPickupTime: morningPickupTime || '8:00 AM',
       eveningDepartureTime: eveningDepartureTime || '4:35 PM',
       color: color || '#2563EB',
@@ -243,13 +297,15 @@ exports.createRoute = async (req, res) => {
     });
 
     await route.save();
+    await syncRouteStops(route._id, college._id, orderedStopsInput);
+    await route.populate('collegeId', 'collegeName code location');
     await route.populate('stops.stop');
 
     return res.status(201).json({
       success: true,
       message:
         routingStatus === 'ok'
-          ? 'Route created and mapped along Hyderabad roads.'
+          ? 'Route created and mapped along road network.'
           : `Route saved, but road routing failed: ${routingError}`,
       route,
     });
@@ -267,6 +323,10 @@ exports.updateRoute = async (req, res) => {
     const route = await Route.findById(req.params.id);
     if (!route) {
       return res.status(404).json({ success: false, message: 'Route not found.' });
+    }
+
+    if (!assertCollegeAccess(req, route.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Route belongs to another college.' });
     }
 
     const {
@@ -301,15 +361,38 @@ exports.updateRoute = async (req, res) => {
     if (active !== undefined) route.active = active;
 
     if (stops) {
-      const orderedStopsInput = stops.slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+      const orderedStopsInput = stops
+        .slice()
+        .sort((a, b) => (a.order || 0) - (b.order || 0))
+        .map((s, idx) => ({
+          stop: s.stop?._id || s.stop,
+          order: idx + 1,
+          scheduledTimeOffsetMinutes: s.scheduledTimeOffsetMinutes || idx * 4,
+        }));
       route.stops = orderedStopsInput;
 
-      const stopIds = orderedStopsInput.map((s) => s.stop?._id || s.stop);
+      const stopIds = orderedStopsInput.map((s) => s.stop);
       const stopDocs = await Stop.find({ _id: { $in: stopIds } });
       const stopMap = new Map(stopDocs.map((d) => [String(d._id), d]));
-      const orderedWaypoints = orderedStopsInput
-        .map((s) => stopMap.get(String(s.stop?._id || s.stop)))
-        .filter(Boolean);
+      const orderedWaypoints = orderedStopsInput.map((s) => stopMap.get(String(s.stop))).filter(Boolean);
+
+      if (orderedWaypoints.length > 0 && !startPoint) {
+        route.startPoint = {
+          name: route.startingLocation || orderedWaypoints[0].name,
+          latitude: orderedWaypoints[0].latitude,
+          longitude: orderedWaypoints[0].longitude,
+          address: orderedWaypoints[0].address,
+        };
+      }
+      if (orderedWaypoints.length > 0 && !endPoint) {
+        const lastWp = orderedWaypoints[orderedWaypoints.length - 1];
+        route.endPoint = {
+          name: route.destination || lastWp.name,
+          latitude: lastWp.latitude,
+          longitude: lastWp.longitude,
+          address: lastWp.address,
+        };
+      }
 
       if (orderedWaypoints.length >= 2) {
         const calc = await calculateRoadRoute(orderedWaypoints);
@@ -329,9 +412,12 @@ exports.updateRoute = async (req, res) => {
       } else {
         route.roadGeometry = [];
       }
+
+      await syncRouteStops(route._id, route.collegeId, orderedStopsInput);
     }
 
     await route.save();
+    await route.populate('collegeId', 'collegeName code location');
     await route.populate('stops.stop');
 
     return res.status(200).json({
@@ -356,6 +442,10 @@ exports.recalculateRoadRoute = async (req, res) => {
     const route = await Route.findById(req.params.id).populate('stops.stop');
     if (!route) {
       return res.status(404).json({ success: false, message: 'Route not found.' });
+    }
+
+    if (!assertCollegeAccess(req, route.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Route belongs to another college.' });
     }
 
     const orderedWaypoints = (route.stops || [])
@@ -445,8 +535,13 @@ exports.deleteRoute = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Route not found.' });
     }
 
+    if (!assertCollegeAccess(req, route.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Route belongs to another college.' });
+    }
+
     await Bus.updateMany({ assignedRoute: route._id }, { assignedRoute: null });
     await Student.updateMany({ assignedRoute: route._id }, { assignedRoute: null });
+    await RouteStop.deleteMany({ route: route._id });
     await Route.findByIdAndDelete(req.params.id);
 
     return res.status(200).json({

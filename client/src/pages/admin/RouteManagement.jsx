@@ -1,6 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { routeAPI, stopAPI } from '../../services/api';
+import { routeAPI, stopAPI, collegeAPI } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import UniversalMap from '../../components/UniversalMap';
+import SearchableSelect from '../../components/SearchableSelect';
+import LocationPickerMap from '../../components/LocationPickerMap';
 import {
   Compass,
   Plus,
@@ -10,10 +13,10 @@ import {
   ArrowDown,
   RefreshCw,
   Clock,
-  MapPin,
   X,
   Layers,
   Search,
+  MapPin,
 } from 'lucide-react';
 
 const ROUTE_COLOR_PALETTE = [
@@ -22,6 +25,10 @@ const ROUTE_COLOR_PALETTE = [
 ];
 
 export default function RouteManagement() {
+  const { user, isSuperAdmin } = useAuth();
+  const [colleges, setColleges] = useState([]);
+  const [selectedCollegeId, setSelectedCollegeId] = useState('');
+
   const [routes, setRoutes] = useState([]);
   const [allStops, setAllStops] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -30,33 +37,48 @@ export default function RouteManagement() {
   const [searchQuery, setSearchQuery] = useState('');
   const [recalcLoading, setRecalcLoading] = useState(false);
 
-  // Modal
+  // Route Modal
   const [showModal, setShowModal] = useState(false);
   const [editId, setEditId] = useState(null);
   const [stopSearch, setStopSearch] = useState('');
   const [saving, setSaving] = useState(false);
   const [formData, setFormData] = useState({
+    collegeId: '',
     busNumber: '',
     code: '',
     name: '',
     academicYear: '2026–27',
     startingLocation: '',
-    destination: 'Vasavi College of Engineering (VCE), Ibrahimbagh, Hyderabad',
+    destination: '',
     morningPickupTime: '8:00 AM',
     eveningDepartureTime: '4:35 PM',
     color: '#2563EB',
     selectedStopIds: [],
   });
 
+  // Inline Create New Stop on Map Modal
+  const [showNewStopModal, setShowNewStopModal] = useState(false);
+  const [savingStop, setSavingStop] = useState(false);
+
+  useEffect(() => {
+    if (isSuperAdmin) {
+      collegeAPI.getAll().then((res) => {
+        if (res.data?.success) setColleges(res.data.colleges || []);
+      });
+    }
+  }, [isSuperAdmin]);
+
   useEffect(() => {
     loadData();
-  }, []);
+  }, [selectedCollegeId]);
 
   const loadData = async () => {
+    setLoading(true);
     try {
-      const [rRes, sRes] = await Promise.all([routeAPI.getAll(), stopAPI.getAll()]);
+      const params = isSuperAdmin && selectedCollegeId ? { collegeId: selectedCollegeId } : {};
+      const [rRes, sRes] = await Promise.all([routeAPI.getAll(params), stopAPI.getAll()]);
       if (rRes.data.success) {
-        setRoutes(rRes.data.routes);
+        setRoutes(rRes.data.routes || []);
         if (rRes.data.routes.length > 0) {
           setSelectedRoute((prev) => {
             if (prev) {
@@ -64,9 +86,11 @@ export default function RouteManagement() {
             }
             return rRes.data.routes[0];
           });
+        } else {
+          setSelectedRoute(null);
         }
       }
-      if (sRes.data.success) setAllStops(sRes.data.stops);
+      if (sRes.data.success) setAllStops(sRes.data.stops || []);
     } catch (e) {
       console.error(e);
     } finally {
@@ -76,18 +100,20 @@ export default function RouteManagement() {
 
   const handleOpenAdd = () => {
     setEditId(null);
-    const vceStop = allStops.find((s) => s.name === 'VCE');
+    const defaultColId = selectedCollegeId || user?.collegeId || '';
+    const defaultCol = colleges.find((c) => String(c._id) === String(defaultColId));
     setFormData({
+      collegeId: defaultColId,
       busNumber: '',
       code: '',
       name: '',
       academicYear: '2026–27',
       startingLocation: '',
-      destination: 'Vasavi College of Engineering (VCE), Ibrahimbagh, Hyderabad',
+      destination: defaultCol?.collegeName || user?.collegeName || '',
       morningPickupTime: '8:00 AM',
       eveningDepartureTime: '4:35 PM',
       color: ROUTE_COLOR_PALETTE[routes.length % ROUTE_COLOR_PALETTE.length],
-      selectedStopIds: vceStop ? [vceStop._id] : [],
+      selectedStopIds: [],
     });
     setStopSearch('');
     setShowModal(true);
@@ -102,12 +128,13 @@ export default function RouteManagement() {
       .filter(Boolean);
 
     setFormData({
+      collegeId: r.collegeId?._id || r.collegeId || '',
       busNumber: r.busNumber || r.code || '',
       code: r.code || '',
       name: r.name || '',
       academicYear: r.academicYear || '2026–27',
       startingLocation: r.startingLocation || r.startPoint?.name || '',
-      destination: r.destination || 'Vasavi College of Engineering (VCE), Ibrahimbagh, Hyderabad',
+      destination: r.destination || r.collegeId?.collegeName || '',
       morningPickupTime: r.morningPickupTime || '8:00 AM',
       eveningDepartureTime: r.eveningDepartureTime || '4:35 PM',
       color: r.color || '#2563EB',
@@ -138,8 +165,39 @@ export default function RouteManagement() {
     });
   };
 
+  const handleCreateInlineStop = async ({ name, area, address, latitude, longitude }) => {
+    setSavingStop(true);
+    try {
+      const res = await stopAPI.create({
+        name,
+        area,
+        address,
+        latitude,
+        longitude,
+        collegeId: formData.collegeId || undefined,
+      });
+      if (res.data?.success && res.data.stop) {
+        const newStop = res.data.stop;
+        setAllStops((prev) => {
+          if (prev.some((s) => String(s._id) === String(newStop._id))) return prev;
+          return [...prev, newStop].sort((a, b) => a.name.localeCompare(b.name));
+        });
+        handleAddStopToSequence(newStop._id);
+        setShowNewStopModal(false);
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Error creating new stop.');
+    } finally {
+      setSavingStop(false);
+    }
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSuperAdmin && !editId && !formData.collegeId) {
+      alert('Please select a college for this route.');
+      return;
+    }
     if (formData.selectedStopIds.length < 2) {
       alert('Please add at least 2 stops in sequence so the road route can be calculated.');
       return;
@@ -154,6 +212,7 @@ export default function RouteManagement() {
       }));
 
       const payload = {
+        collegeId: formData.collegeId || undefined,
         busNumber: formData.busNumber || formData.code,
         code: formData.code || formData.busNumber.replace(/\s+/g, '-'),
         name: formData.name,
@@ -211,6 +270,7 @@ export default function RouteManagement() {
       r.name?.toLowerCase().includes(term) ||
       r.busNumber?.toLowerCase().includes(term) ||
       r.startingLocation?.toLowerCase().includes(term) ||
+      r.collegeId?.collegeName?.toLowerCase().includes(term) ||
       r.stops?.some((s) => s.stop?.name?.toLowerCase().includes(term))
     );
   });
@@ -219,22 +279,33 @@ export default function RouteManagement() {
 
   return (
     <div className="space-y-4 sm:space-y-6">
-      {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white p-5 sm:p-6 rounded-2xl border border-campus-border shadow-soft">
         <div>
           <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-50 text-campus-royal text-[11px] font-bold mb-1">
-            Vasavi College of Engineering • Academic Year 2026–27
+            {isSuperAdmin ? 'Multi-College Route Manager' : user?.collegeName || 'College Transit'} • Academic Year 2026–27
           </div>
           <h1 className="text-lg sm:text-xl font-bold text-campus-navy flex items-center gap-2">
             <Compass className="w-5 h-5 text-campus-royal" />
             Bus Route Management (Road Network)
           </h1>
           <p className="text-xs text-campus-muted mt-0.5">
-            Every route follows actual Hyderabad roads via driving navigation. Edit or reorder stops to recalculate automatically.
+            Build college-specific bus routes using shared predefined stops or create new stops on the map.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          {isSuperAdmin && (
+            <div className="w-full sm:w-60">
+              <SearchableSelect
+                options={colleges}
+                value={selectedCollegeId}
+                onChange={setSelectedCollegeId}
+                allowClear
+                clearLabel="All Colleges"
+                placeholder="Filter by College..."
+              />
+            </div>
+          )}
           <button
             onClick={() => setShowAllOnMap(!showAllOnMap)}
             className={`flex-1 sm:flex-none px-3.5 py-2.5 rounded-xl border text-xs font-bold transition flex items-center justify-center gap-1.5 ${
@@ -256,9 +327,7 @@ export default function RouteManagement() {
         </div>
       </div>
 
-      {/* Main Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
-        {/* Routes List */}
         <div className="space-y-3">
           <div className="relative">
             <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -274,7 +343,11 @@ export default function RouteManagement() {
           <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
             {loading ? (
               <div className="p-8 text-center text-xs text-campus-muted bg-white rounded-2xl border border-campus-border">
-                Loading VCE 2026–27 routes...
+                Loading routes...
+              </div>
+            ) : filteredRoutes.length === 0 ? (
+              <div className="p-8 text-center text-xs text-campus-muted bg-white rounded-2xl border border-campus-border">
+                No routes found. Click "Add Route" to create one.
               </div>
             ) : (
               filteredRoutes.map((r) => {
@@ -299,9 +372,11 @@ export default function RouteManagement() {
                           style={{ backgroundColor: r.color || '#2563EB' }}
                         ></span>
                         <span className="font-bold text-campus-navy">{r.busNumber || r.code}</span>
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-campus-muted font-semibold">
-                          {r.academicYear || '2026–27'}
-                        </span>
+                        {r.collegeId?.collegeName && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-teal-50 text-campus-teal font-semibold truncate max-w-[120px]">
+                            {r.collegeId.code || r.collegeId.collegeName}
+                          </span>
+                        )}
                       </div>
                       <span className="text-[11px] font-semibold text-campus-teal">
                         {r.distanceKm ? `${r.distanceKm} km` : 'Route'}
@@ -354,14 +429,13 @@ export default function RouteManagement() {
           </div>
         </div>
 
-        {/* Road-Based Map Preview + Stop Sequence */}
         <div className="lg:col-span-2 space-y-4">
           <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <div>
                 <h2 className="text-sm font-bold text-campus-navy">
                   {showAllOnMap
-                    ? `All ${routes.length} VCE Hyderabad Road Routes (2026–27)`
+                    ? `All ${routes.length} Road Routes`
                     : selectedRoute?.name || 'Select a Route'}
                 </h2>
                 {!showAllOnMap && selectedRoute && (
@@ -392,13 +466,12 @@ export default function RouteManagement() {
                 routeColor={selectedRoute?.color || '#2563EB'}
                 routingStatus={selectedRoute?.routingStatus || 'ok'}
                 routingError={selectedRoute?.routingError || ''}
-                busNumber={selectedRoute?.busNumber || 'VCE'}
+                busNumber={selectedRoute?.busNumber || selectedRoute?.code || 'BUS'}
                 height="420px"
               />
             )}
           </div>
 
-          {/* Complete Ordered Stop Sequence */}
           {!showAllOnMap && selectedRoute && (
             <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft">
               <h3 className="text-xs font-bold text-campus-navy uppercase tracking-wider mb-3">
@@ -407,13 +480,7 @@ export default function RouteManagement() {
               <div className="flex flex-wrap items-center gap-2">
                 {(selectedRoute.stops || []).map((s, idx) => (
                   <div key={idx} className="flex items-center gap-1.5">
-                    <span
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border ${
-                        s.stop?.name === 'VCE'
-                          ? 'bg-rose-50 text-rose-800 border-rose-200 font-bold'
-                          : 'bg-slate-50 text-campus-dark border-campus-border'
-                      }`}
-                    >
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border bg-slate-50 text-campus-dark border-campus-border">
                       <span className="text-[10px] font-bold text-campus-muted">{idx + 1}.</span>
                       {s.stop?.name}
                     </span>
@@ -434,7 +501,7 @@ export default function RouteManagement() {
           <div className="bg-white rounded-t-2xl sm:rounded-2xl max-w-2xl w-full p-5 sm:p-6 shadow-elevated border border-campus-border max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-campus-border">
               <h2 className="font-bold text-sm sm:text-base text-campus-navy">
-                {editId ? `Edit Route: ${formData.busNumber}` : 'Create Official College Bus Route'}
+                {editId ? `Edit Route: ${formData.busNumber || formData.code}` : 'Create College Bus Route'}
               </h2>
               <button onClick={() => setShowModal(false)} className="text-slate-400 hover:text-campus-navy p-1">
                 <X className="w-5 h-5" />
@@ -442,6 +509,25 @@ export default function RouteManagement() {
             </div>
 
             <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+              {isSuperAdmin && !editId && (
+                <div>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Select College</label>
+                  <SearchableSelect
+                    options={colleges}
+                    value={formData.collegeId}
+                    onChange={(val) => {
+                      const col = colleges.find((c) => String(c._id) === String(val));
+                      setFormData({
+                        ...formData,
+                        collegeId: val,
+                        destination: col?.collegeName || formData.destination,
+                      });
+                    }}
+                    placeholder="Select college..."
+                  />
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-campus-dark mb-1">Bus Number</label>
@@ -454,7 +540,7 @@ export default function RouteManagement() {
                       setFormData({
                         ...formData,
                         busNumber: e.target.value,
-                        code: e.target.value.replace(/\s+/g, '-').toUpperCase(),
+                        code: editId ? formData.code : e.target.value.replace(/\s+/g, '-').toUpperCase(),
                       })
                     }
                     className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border uppercase font-bold"
@@ -465,7 +551,7 @@ export default function RouteManagement() {
                   <input
                     type="text"
                     required
-                    placeholder="BUS 21 – Tarnaka to VCE"
+                    placeholder="BUS 21 – Tarnaka to Campus"
                     value={formData.name}
                     onChange={(e) => setFormData({ ...formData, name: e.target.value })}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border"
@@ -506,7 +592,6 @@ export default function RouteManagement() {
                 </div>
               </div>
 
-              {/* Route Color Picker */}
               <div>
                 <label className="block text-xs font-semibold text-campus-dark mb-1.5">Route Map Color</label>
                 <div className="flex flex-wrap items-center gap-2">
@@ -526,7 +611,6 @@ export default function RouteManagement() {
 
               {/* Two-Column Stop Sequence Builder */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-                {/* Left: Ordered Sequence */}
                 <div>
                   <label className="block text-xs font-bold text-campus-navy mb-1.5">
                     Ordered Stop Sequence ({formData.selectedStopIds.length})
@@ -583,16 +667,25 @@ export default function RouteManagement() {
                   </div>
                 </div>
 
-                {/* Right: Available Hyderabad Stops */}
                 <div>
-                  <label className="block text-xs font-bold text-campus-navy mb-1.5">
-                    Add Hyderabad Stops
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-bold text-campus-navy">
+                      Shared Predefined Stops
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowNewStopModal(true)}
+                      className="text-[11px] font-bold text-campus-royal hover:underline flex items-center gap-1"
+                    >
+                      <MapPin className="w-3 h-3" />
+                      + New Stop on Map
+                    </button>
+                  </div>
                   <input
                     type="text"
                     value={stopSearch}
                     onChange={(e) => setStopSearch(e.target.value)}
-                    placeholder="Filter available stops..."
+                    placeholder="Filter shared stops..."
                     className="w-full px-3 py-1.5 mb-2 text-xs rounded-lg border border-campus-border"
                   />
                   <div className="border border-campus-border rounded-xl p-2 h-44 overflow-y-auto space-y-1 bg-slate-50">
@@ -600,7 +693,7 @@ export default function RouteManagement() {
                       .filter(
                         (s) =>
                           !formData.selectedStopIds.includes(s._id) &&
-                          (s.name.toLowerCase().includes(stopSearch.toLowerCase()) ||
+                          (s.name?.toLowerCase().includes(stopSearch.toLowerCase()) ||
                             s.area?.toLowerCase().includes(stopSearch.toLowerCase()))
                       )
                       .map((stop) => (
@@ -610,7 +703,13 @@ export default function RouteManagement() {
                           onClick={() => handleAddStopToSequence(stop._id)}
                           className="w-full text-left flex items-center justify-between p-2 rounded-lg bg-white hover:bg-blue-50 border border-campus-border text-xs transition"
                         >
-                          <span className="font-medium text-campus-dark truncate">{stop.name}</span>
+                          <div className="min-w-0">
+                            <div className="font-medium text-campus-dark truncate">{stop.name}</div>
+                            <div className="text-[10px] text-campus-muted truncate">
+                              {stop.area}
+                              {stop.createdByCollege?.code ? ` • ${stop.createdByCollege.code}` : ''}
+                            </div>
+                          </div>
                           <span className="text-[10px] font-bold text-campus-royal shrink-0 ml-2">+ Add</span>
                         </button>
                       ))}
@@ -635,6 +734,30 @@ export default function RouteManagement() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Inline New Stop on Map Modal */}
+      {showNewStopModal && (
+        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-[60] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-xl w-full p-5 sm:p-6 shadow-elevated border border-campus-border max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 mb-4 border-b border-campus-border">
+              <h2 className="font-bold text-sm sm:text-base text-campus-navy">
+                Create & Add Bus Stop on Map
+              </h2>
+              <button
+                onClick={() => setShowNewStopModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-campus-navy"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <LocationPickerMap
+              onSave={handleCreateInlineStop}
+              onCancel={() => setShowNewStopModal(false)}
+              saving={savingStop}
+            />
           </div>
         </div>
       )}

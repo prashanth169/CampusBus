@@ -17,6 +17,7 @@ const { setSocketIO: setTripSocketIO } = require('./controllers/tripController')
 
 // Route imports
 const authRoutes = require('./routes/authRoutes');
+const collegeRoutes = require('./routes/collegeRoutes');
 const busRoutes = require('./routes/busRoutes');
 const routeRoutes = require('./routes/routeRoutes');
 const stopRoutes = require('./routes/stopRoutes');
@@ -56,6 +57,7 @@ app.use(express.urlencoded({ extended: true }));
 
 // API Routes
 app.use('/api/auth', authRoutes);
+app.use('/api/colleges', collegeRoutes);
 app.use('/api/buses', busRoutes);
 app.use('/api/routes', routeRoutes);
 app.use('/api/stops', stopRoutes);
@@ -70,7 +72,7 @@ app.use('/api/analytics', analyticsRoutes);
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'online',
-    system: 'CampusBus - Smart College Bus Tracking System',
+    system: 'Campus Bus Mate - Multi-College Smart Transit Platform',
     timestamp: new Date().toISOString(),
   });
 });
@@ -91,13 +93,13 @@ async function start() {
   try {
     await connectDB();
 
-    // Auto seed demo data if DB is empty
-    const seedScript = require('./scripts/seed');
-    await seedScript.autoSeedIfEmpty();
+    // Ensure safe schema compatibility & VCE route preservation without deleting existing data
+    const { ensureMultiCollegeCompatibility } = require('./scripts/migrateMultiCollege');
+    await ensureMultiCollegeCompatibility();
 
     server.listen(PORT, () => {
       console.log(`=======================================================`);
-      console.log(` CampusBus Server Running on http://localhost:${PORT}`);
+      console.log(` Campus Bus Mate Server Running on http://localhost:${PORT}`);
       console.log(` Real-time tracking enabled via Socket.IO`);
       console.log(`=======================================================`);
     });

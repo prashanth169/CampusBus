@@ -2,6 +2,12 @@ const mongoose = require('mongoose');
 
 const tripSchema = new mongoose.Schema(
   {
+    collegeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'College',
+      default: null,
+      index: true,
+    },
     bus: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Bus',

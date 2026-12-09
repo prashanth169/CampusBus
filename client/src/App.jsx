@@ -8,6 +8,8 @@ import ProtectedRoute from './routes/ProtectedRoute';
 
 // Public Pages
 import Login from './pages/public/Login';
+import Register from './pages/public/Register';
+import DriverRegister from './pages/public/DriverRegister';
 import ForgotPassword from './pages/public/ForgotPassword';
 import About from './pages/public/About';
 
@@ -57,6 +59,8 @@ export default function App() {
           {/* Public Routes */}
           <Route path="/" element={<RootRedirect />} />
           <Route path="/login" element={<Login />} />
+          <Route path="/register" element={<Register />} />
+          <Route path="/register/driver" element={<DriverRegister />} />
           <Route path="/forgot-password" element={<ForgotPassword />} />
           <Route path="/about" element={<About />} />
 

@@ -3,27 +3,44 @@ const Driver = require('../models/Driver');
 const Route = require('../models/Route');
 const Student = require('../models/Student');
 const Trip = require('../models/Trip');
+const College = require('../models/College');
 const { determineNextStop, headingToDirection } = require('../services/geoService');
+const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 /**
- * Get all buses (supports search by bus number or route name)
+ * Get all buses (supports collegeId, routeId, stopId, busNumber, search)
+ * Admins are scoped strictly to their assigned college; students/superadmins can filter across colleges.
  * GET /api/buses
  */
 exports.getAllBuses = async (req, res) => {
   try {
-    const { status, search } = req.query;
+    const { status, search, collegeId: qCollegeId, routeId, stopId, busNumber } = req.query;
     const query = {};
+
+    if (req.user?.role === 'admin') {
+      const scopeCollegeId = resolveAdminCollegeScope(req);
+      if (!scopeCollegeId) {
+        return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
+      }
+      query.collegeId = scopeCollegeId;
+    } else if (qCollegeId) {
+      query.collegeId = qCollegeId;
+    }
 
     if (status) {
       query.status = status;
     }
 
+    if (routeId) {
+      query.assignedRoute = routeId;
+    }
+
     let buses = await Bus.find(query)
+      .populate('collegeId', 'collegeName code location')
       .populate({
         path: 'assignedDriver',
         populate: {
           path: 'user',
-          // Protect PII for students: only expose name (and mobile for admins/drivers)
           select: req.user?.role === 'student' ? 'fullName' : 'fullName email mobileNumber',
         },
       })
@@ -41,7 +58,6 @@ exports.getAllBuses = async (req, res) => {
       return codeA.localeCompare(codeB, undefined, { numeric: true, sensitivity: 'base' });
     });
 
-    // Ensure route stops are in exact sequence
     buses = buses.map((b) => {
       if (b.assignedRoute && b.assignedRoute.stops) {
         b.assignedRoute.stops = b.assignedRoute.stops.slice().sort((x, y) => x.order - y.order);
@@ -49,15 +65,32 @@ exports.getAllBuses = async (req, res) => {
       return b;
     });
 
+    if (busNumber && busNumber.trim()) {
+      const bTerm = busNumber.trim().toLowerCase();
+      buses = buses.filter((b) => b.busNumber?.toLowerCase().includes(bTerm));
+    }
+
+    if (stopId) {
+      buses = buses.filter((b) =>
+        b.assignedRoute?.stops?.some((s) => String(s.stop?._id || s.stop) === String(stopId))
+      );
+    }
+
     if (search && search.trim()) {
       const term = search.trim().toLowerCase();
       buses = buses.filter(
         (b) =>
           b.busNumber?.toLowerCase().includes(term) ||
           b.registrationNumber?.toLowerCase().includes(term) ||
+          b.collegeId?.collegeName?.toLowerCase().includes(term) ||
           b.assignedRoute?.name?.toLowerCase().includes(term) ||
+          b.assignedRoute?.code?.toLowerCase().includes(term) ||
           b.assignedRoute?.startingLocation?.toLowerCase().includes(term) ||
-          b.assignedRoute?.stops?.some((s) => s.stop?.name?.toLowerCase().includes(term))
+          b.assignedRoute?.stops?.some(
+            (s) =>
+              s.stop?.name?.toLowerCase().includes(term) ||
+              s.stop?.area?.toLowerCase().includes(term)
+          )
       );
     }
 
@@ -72,7 +105,7 @@ exports.getAllBuses = async (req, res) => {
 };
 
 /**
- * Get single bus by ID (with active trip & privacy protection for students)
+ * Get single bus by ID
  * GET /api/buses/:id
  */
 exports.getBusById = async (req, res) => {
@@ -80,6 +113,7 @@ exports.getBusById = async (req, res) => {
     const isStudent = req.user?.role === 'student';
 
     const bus = await Bus.findById(req.params.id)
+      .populate('collegeId', 'collegeName code location')
       .populate({
         path: 'assignedDriver',
         populate: {
@@ -97,11 +131,14 @@ exports.getBusById = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Bus not found.' });
     }
 
+    if (req.user?.role === 'admin' && !assertCollegeAccess(req, bus.collegeId?._id || bus.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
+    }
+
     if (bus.assignedRoute?.stops) {
       bus.assignedRoute.stops.sort((a, b) => a.order - b.order);
     }
 
-    // Active trip if any
     const activeTrip = await Trip.findOne({ bus: bus._id, status: { $in: ['in_progress', 'delayed'] } })
       .populate({
         path: 'route',
@@ -112,7 +149,6 @@ exports.getBusById = async (req, res) => {
         populate: { path: 'user', select: isStudent ? 'fullName' : 'fullName mobileNumber' },
       });
 
-    // Only expose passenger list to admin/superadmin/driver (not students!)
     let students = [];
     let studentCount = 0;
     if (!isStudent) {
@@ -137,12 +173,25 @@ exports.getBusById = async (req, res) => {
 };
 
 /**
- * Create new bus
+ * Create new bus (College-scoped)
  * POST /api/buses
  */
 exports.createBus = async (req, res) => {
   try {
-    const { busNumber, registrationNumber, capacity, model, assignedDriver, assignedRoute } = req.body;
+    const {
+      busNumber,
+      registrationNumber,
+      capacity,
+      model,
+      assignedDriver,
+      assignedRoute,
+      collegeId: bodyCollegeId,
+    } = req.body;
+
+    const targetCollegeId = resolveAdminCollegeScope(req, bodyCollegeId);
+    if (!targetCollegeId) {
+      return res.status(400).json({ success: false, message: 'College selection is required.' });
+    }
 
     if (!busNumber || !registrationNumber) {
       return res.status(400).json({
@@ -151,23 +200,30 @@ exports.createBus = async (req, res) => {
       });
     }
 
+    const college = await College.findById(targetCollegeId);
+    if (!college) {
+      return res.status(400).json({ success: false, message: 'Invalid college selected.' });
+    }
+
+    const normalizedBusNum = busNumber.toUpperCase().trim();
+    const normalizedRegNum = registrationNumber.toUpperCase().trim();
+
     const existing = await Bus.findOne({
-      $or: [
-        { busNumber: busNumber.toUpperCase().trim() },
-        { registrationNumber: registrationNumber.toUpperCase().trim() },
-      ],
+      collegeId: college._id,
+      busNumber: normalizedBusNum,
     });
 
     if (existing) {
       return res.status(400).json({
         success: false,
-        message: 'A bus with this bus number or registration number already exists.',
+        message: `Bus ${normalizedBusNum} already exists for ${college.collegeName}.`,
       });
     }
 
     const bus = new Bus({
-      busNumber: busNumber.toUpperCase().trim(),
-      registrationNumber: registrationNumber.toUpperCase().trim(),
+      collegeId: college._id,
+      busNumber: normalizedBusNum,
+      registrationNumber: normalizedRegNum,
       capacity: capacity || 45,
       model: model || 'College Standard Bus',
       assignedDriver: assignedDriver || null,
@@ -182,10 +238,15 @@ exports.createBus = async (req, res) => {
       await Driver.findByIdAndUpdate(assignedDriver, { assignedBus: bus._id });
     }
 
+    const populated = await Bus.findById(bus._id)
+      .populate('collegeId', 'collegeName code')
+      .populate({ path: 'assignedDriver', populate: { path: 'user', select: 'fullName' } })
+      .populate('assignedRoute', 'name code');
+
     return res.status(201).json({
       success: true,
       message: 'Bus created successfully.',
-      bus,
+      bus: populated,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -203,6 +264,10 @@ exports.updateBus = async (req, res) => {
 
     if (!bus) {
       return res.status(404).json({ success: false, message: 'Bus not found.' });
+    }
+
+    if (!assertCollegeAccess(req, bus.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
     }
 
     if (busNumber) bus.busNumber = busNumber.toUpperCase().trim();
@@ -248,6 +313,10 @@ exports.deleteBus = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Bus not found.' });
     }
 
+    if (!assertCollegeAccess(req, bus.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
+    }
+
     const activeTrip = await Trip.findOne({ bus: bus._id, status: { $in: ['in_progress', 'delayed'] } });
     if (activeTrip) {
       return res.status(400).json({
@@ -281,7 +350,8 @@ exports.getBusLiveLocation = async (req, res) => {
     const isStudent = req.user?.role === 'student';
 
     const bus = await Bus.findById(req.params.id)
-      .select('busNumber registrationNumber status currentLocation deviceStatus assignedDriver assignedRoute')
+      .select('busNumber registrationNumber status currentLocation deviceStatus assignedDriver assignedRoute collegeId')
+      .populate('collegeId', 'collegeName code location')
       .populate({
         path: 'assignedDriver',
         populate: { path: 'user', select: isStudent ? 'fullName' : 'fullName mobileNumber' },
@@ -293,6 +363,10 @@ exports.getBusLiveLocation = async (req, res) => {
 
     if (!bus) {
       return res.status(404).json({ success: false, message: 'Bus not found.' });
+    }
+
+    if (req.user?.role === 'admin' && !assertCollegeAccess(req, bus.collegeId?._id || bus.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
     }
 
     const activeTrip = await Trip.findOne({
@@ -325,6 +399,7 @@ exports.getBusLiveLocation = async (req, res) => {
     return res.status(200).json({
       success: true,
       busId: bus._id,
+      college: bus.collegeId,
       busNumber: bus.busNumber,
       registrationNumber: bus.registrationNumber,
       status: bus.status,

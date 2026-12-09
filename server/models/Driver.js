@@ -8,11 +8,37 @@ const driverSchema = new mongoose.Schema(
       required: true,
       unique: true,
     },
+    collegeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'College',
+      default: null,
+      index: true,
+    },
     licenseNumber: {
       type: String,
       required: [true, 'License number is required'],
       trim: true,
+      uppercase: true,
       unique: true,
+    },
+    licenseDetails: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    licenseExpiry: {
+      type: Date,
+      default: null,
+    },
+    address: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    additionalDetails: {
+      type: String,
+      trim: true,
+      default: '',
     },
     experienceYears: {
       type: Number,
@@ -32,6 +58,12 @@ const driverSchema = new mongoose.Schema(
       type: String,
       enum: ['available', 'on_duty', 'off_duty'],
       default: 'available',
+    },
+    approvalStatus: {
+      type: String,
+      enum: ['PENDING', 'APPROVED', 'REJECTED'],
+      default: 'APPROVED',
+      index: true,
     },
     emergencyContact: {
       type: String,

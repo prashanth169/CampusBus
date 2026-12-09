@@ -1,10 +1,19 @@
 const jwt = require('jsonwebtoken');
-const crypto = require('crypto');
+const { OAuth2Client } = require('google-auth-library');
 const User = require('../models/User');
 const Student = require('../models/Student');
 const Driver = require('../models/Driver');
+const College = require('../models/College');
 const { JWT_SECRET } = require('../middleware/auth');
-const { sendEmail } = require('../services/emailService');
+const { createAndSendOtp, verifyOtp } = require('../services/otpService');
+const { isGoogleMapsConfigured } = require('../services/routingService');
+const { validateEmail, validateMobile, validatePasswordStrength } = require('../utils/validators');
+
+const getGoogleClient = () => {
+  const clientId = process.env.GOOGLE_CLIENT_ID;
+  if (!clientId) return null;
+  return new OAuth2Client(clientId);
+};
 
 const generateToken = (user) => {
   return jwt.sign(
@@ -13,10 +22,349 @@ const generateToken = (user) => {
       email: user.email,
       role: user.role,
       fullName: user.fullName,
+      collegeId: user.collegeId || null,
+      tokenVersion: user.tokenVersion || 0,
     },
     JWT_SECRET,
     { expiresIn: '7d' }
   );
+};
+
+const formatUserResponse = (user) => ({
+  id: user._id,
+  fullName: user.fullName,
+  email: user.email,
+  mobileNumber: user.mobileNumber || '',
+  role: user.role,
+  collegeId: user.collegeId || null,
+  collegeName: user.collegeName || '',
+  avatar: user.avatar || '',
+  emailVerified: Boolean(user.emailVerified),
+  approvalStatus: user.approvalStatus || 'approved',
+  authProvider: user.authProvider || 'local',
+  lastLogin: user.lastLogin,
+});
+
+async function fetchUserProfile(user) {
+  if (user.role === 'student') {
+    return Student.findOne({ user: user._id })
+      .populate('collegeId', 'collegeName code location')
+      .populate({
+        path: 'assignedBus',
+        populate: [{ path: 'assignedDriver', populate: { path: 'user', select: 'fullName email' } }],
+      })
+      .populate({
+        path: 'assignedRoute',
+        populate: { path: 'stops.stop' },
+      })
+      .populate('assignedStop');
+  }
+  if (user.role === 'driver') {
+    return Driver.findOne({ user: user._id })
+      .populate('collegeId', 'collegeName code location')
+      .populate({
+        path: 'assignedBus',
+        populate: { path: 'assignedRoute', populate: { path: 'stops.stop' } },
+      })
+      .populate({
+        path: 'currentTrip',
+        populate: { path: 'route', populate: { path: 'stops.stop' } },
+      });
+  }
+  return null;
+}
+
+/**
+ * Public auth & map configuration (never exposes secrets)
+ * GET /api/auth/config
+ */
+exports.getAuthConfig = (req, res) => {
+  const googleClientId = process.env.GOOGLE_CLIENT_ID || null;
+  return res.status(200).json({
+    success: true,
+    googleAuthEnabled: Boolean(googleClientId),
+    googleClientId,
+    googleMapsEnabled: isGoogleMapsConfigured(),
+    googleMapsApiKey: isGoogleMapsConfigured() ? process.env.GOOGLE_MAPS_API_KEY : null,
+  });
+};
+
+/**
+ * Student Registration with Email OTP Verification
+ * POST /api/auth/register/student
+ */
+exports.registerStudent = async (req, res) => {
+  try {
+    const {
+      fullName,
+      email,
+      mobileNumber,
+      password,
+      confirmPassword,
+      collegeId,
+      rollNumber,
+      department,
+      year,
+    } = req.body;
+
+    if (!fullName || !fullName.trim()) {
+      return res.status(400).json({ success: false, message: 'Full name is required.' });
+    }
+    if (!validateEmail(email)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+    }
+    if (!validateMobile(mobileNumber)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid 10-digit mobile number.' });
+    }
+    if (!collegeId) {
+      return res.status(400).json({ success: false, message: 'Please select your college.' });
+    }
+    if (!password || !confirmPassword) {
+      return res.status(400).json({ success: false, message: 'Password and confirm password are required.' });
+    }
+    if (password !== confirmPassword) {
+      return res.status(400).json({ success: false, message: 'Password and confirm password do not match.' });
+    }
+
+    const strength = validatePasswordStrength(password);
+    if (!strength.valid) {
+      return res.status(400).json({ success: false, message: strength.message });
+    }
+
+    const college = await College.findOne({ _id: collegeId, status: 'approved', isActive: { $ne: false } });
+    if (!college) {
+      return res.status(400).json({ success: false, message: 'Selected college is invalid or inactive.' });
+    }
+
+    const normalizedEmail = email.toLowerCase().trim();
+    const cleanedMobile = mobileNumber.trim();
+
+    const existingUser = await User.findOne({ email: normalizedEmail });
+    if (existingUser) {
+      if (existingUser.emailVerified) {
+        return res.status(409).json({
+          success: false,
+          message: 'An account with this email already exists. Please log in instead.',
+        });
+      }
+      if (existingUser.role !== 'student') {
+        return res.status(409).json({
+          success: false,
+          message: 'An account with this email already exists.',
+        });
+      }
+    }
+
+    // Check duplicate mobile number on another verified account
+    const mobileConflict = await User.findOne({
+      mobileNumber: cleanedMobile,
+      email: { $ne: normalizedEmail },
+    });
+    if (mobileConflict) {
+      return res.status(409).json({
+        success: false,
+        message: 'This mobile number is already registered to another account.',
+      });
+    }
+
+    let user = existingUser;
+    if (!user) {
+      user = new User({
+        fullName: fullName.trim(),
+        email: normalizedEmail,
+        mobileNumber: cleanedMobile,
+        password,
+        role: 'student',
+        collegeId: college._id,
+        collegeName: college.collegeName,
+        emailVerified: false,
+        approvalStatus: 'approved',
+        isActive: false,
+        authProvider: 'local',
+      });
+    } else {
+      user.fullName = fullName.trim();
+      user.mobileNumber = cleanedMobile;
+      user.password = password;
+      user.collegeId = college._id;
+      user.collegeName = college.collegeName;
+      user.isActive = false;
+    }
+
+    await user.save();
+
+    let student = await Student.findOne({ user: user._id });
+    if (!student) {
+      student = new Student({
+        user: user._id,
+        collegeId: college._id,
+        department: department?.trim() || 'General',
+        year: year?.trim() || '1st Year',
+      });
+      if (rollNumber && rollNumber.trim()) {
+        student.rollNumber = rollNumber.toUpperCase().trim();
+      }
+    } else {
+      student.collegeId = college._id;
+      if (department) student.department = department.trim();
+      if (year) student.year = year.trim();
+      if (rollNumber && rollNumber.trim()) student.rollNumber = rollNumber.toUpperCase().trim();
+    }
+    await student.save();
+
+    const otpRes = await createAndSendOtp({
+      email: normalizedEmail,
+      mobileNumber: cleanedMobile,
+      purpose: 'student_registration',
+      userName: user.fullName,
+    });
+
+    if (!otpRes.success) {
+      if (!existingUser) {
+        await Student.deleteOne({ user: user._id });
+        await User.deleteOne({ _id: user._id });
+      }
+      return res.status(otpRes.status || 502).json({
+        success: false,
+        retryAfterSeconds: otpRes.retryAfterSeconds,
+        message: otpRes.message,
+      });
+    }
+
+    return res.status(201).json({
+      success: true,
+      requiresOtpVerification: true,
+      email: normalizedEmail,
+      expiryMinutes: otpRes.expiryMinutes,
+      cooldownSeconds: otpRes.cooldownSeconds,
+      message: `Verification OTP sent to ${normalizedEmail}. Please verify your email to activate your account.`,
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: 'A student account with this email, mobile number, or roll number already exists.',
+      });
+    }
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Verify Registration OTP & Activate Student Account
+ * POST /api/auth/verify-otp
+ */
+exports.verifyRegistrationOtp = async (req, res) => {
+  try {
+    const { email, otp } = req.body;
+    if (!validateEmail(email) || !otp) {
+      return res.status(400).json({ success: false, message: 'Email and OTP code are required.' });
+    }
+
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = await User.findOne({ email: normalizedEmail });
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Account not found. Please register first.' });
+    }
+
+    if (user.emailVerified && user.isActive) {
+      return res.status(400).json({
+        success: false,
+        message: 'Account is already verified and active. Please log in.',
+      });
+    }
+
+    const verifyRes = await verifyOtp({
+      email: normalizedEmail,
+      otp,
+      purpose: 'student_registration',
+      markUsed: true,
+    });
+
+    if (!verifyRes.success) {
+      return res.status(verifyRes.status || 400).json({
+        success: false,
+        message: verifyRes.message,
+      });
+    }
+
+    user.emailVerified = true;
+    user.isActive = true;
+    user.lastLogin = new Date();
+    await user.save();
+
+    const token = generateToken(user);
+    const profile = await fetchUserProfile(user);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Email verified successfully! Your student account is now active.',
+      token,
+      user: formatUserResponse(user),
+      profile,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Resend OTP (Registration or Password Reset)
+ * POST /api/auth/resend-otp
+ */
+exports.resendOtp = async (req, res) => {
+  try {
+    const { email, purpose = 'student_registration' } = req.body;
+    if (!validateEmail(email)) {
+      return res.status(400).json({ success: false, message: 'Valid email address is required.' });
+    }
+    if (!['student_registration', 'password_reset'].includes(purpose)) {
+      return res.status(400).json({ success: false, message: 'Invalid OTP purpose.' });
+    }
+
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = await User.findOne({ email: normalizedEmail });
+    if (!user) {
+      if (purpose === 'password_reset') {
+        return res.status(200).json({
+          success: true,
+          message: 'If this email is registered, a new OTP has been sent.',
+        });
+      }
+      return res.status(404).json({ success: false, message: 'Account not found.' });
+    }
+
+    if (purpose === 'student_registration' && user.emailVerified && user.isActive) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email is already verified. Please log in.',
+      });
+    }
+
+    const otpRes = await createAndSendOtp({
+      email: normalizedEmail,
+      mobileNumber: user.mobileNumber || null,
+      purpose,
+      userName: user.fullName,
+    });
+
+    if (!otpRes.success) {
+      return res.status(otpRes.status || 429).json({
+        success: false,
+        retryAfterSeconds: otpRes.retryAfterSeconds,
+        message: otpRes.message,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      expiryMinutes: otpRes.expiryMinutes,
+      cooldownSeconds: otpRes.cooldownSeconds,
+      message: `A new OTP has been sent to ${normalizedEmail}.`,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
 };
 
 /**
@@ -42,18 +390,44 @@ exports.login = async (req, res) => {
       });
     }
 
-    if (!user.isActive) {
+    if (user.role === 'driver' && user.approvalStatus && user.approvalStatus !== 'approved') {
       return res.status(403).json({
         success: false,
-        message: 'Your account has been deactivated. Please contact the administrator.',
+        approvalStatus: user.approvalStatus,
+        message:
+          user.approvalStatus === 'pending'
+            ? `Your driver access request for ${user.collegeName || 'your college'} is pending administrator approval.`
+            : `Your driver access request was rejected.${user.approvalReason ? ` Reason: ${user.approvalReason}` : ''}`,
       });
     }
 
-    // Optional role check if client passed expected role
+    if (user.role === 'student' && user.emailVerified === false) {
+      return res.status(403).json({
+        success: false,
+        requiresOtpVerification: true,
+        email: user.email,
+        message: 'Please verify your email with the OTP sent during registration before logging in.',
+      });
+    }
+
+    if (!user.isActive) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account is inactive or deactivated. Please contact the administrator.',
+      });
+    }
+
     if (role && user.role !== role && user.role !== 'superadmin') {
       return res.status(403).json({
         success: false,
         message: `Account is registered as '${user.role}', not '${role}'. Please select the correct portal.`,
+      });
+    }
+
+    if (user.authProvider === 'google' && !user.password) {
+      return res.status(400).json({
+        success: false,
+        message: 'This account uses Google Sign-In. Please click "Sign in with Google" or use Forgot Password to set a password.',
       });
     }
 
@@ -65,39 +439,17 @@ exports.login = async (req, res) => {
       });
     }
 
-    // Update last login
     user.lastLogin = new Date();
     await user.save();
 
     const token = generateToken(user);
-
-    // Fetch linked role-specific details
-    let profileData = null;
-    if (user.role === 'student') {
-      profileData = await Student.findOne({ user: user._id })
-        .populate('assignedBus')
-        .populate('assignedRoute')
-        .populate('assignedStop');
-    } else if (user.role === 'driver') {
-      profileData = await Driver.findOne({ user: user._id })
-        .populate('assignedBus')
-        .populate('currentTrip');
-    }
+    const profileData = await fetchUserProfile(user);
 
     return res.status(200).json({
       success: true,
       message: 'Login successful',
       token,
-      user: {
-        id: user._id,
-        fullName: user.fullName,
-        email: user.email,
-        mobileNumber: user.mobileNumber,
-        role: user.role,
-        collegeName: user.collegeName,
-        avatar: user.avatar,
-        lastLogin: user.lastLogin,
-      },
+      user: formatUserResponse(user),
       profile: profileData,
     });
   } catch (error) {
@@ -110,43 +462,191 @@ exports.login = async (req, res) => {
 };
 
 /**
+ * Google Sign-In & Sign-Up
+ * POST /api/auth/google
+ */
+exports.googleAuth = async (req, res) => {
+  try {
+    const { credential, collegeId, role } = req.body;
+    const googleClient = getGoogleClient();
+
+    if (!googleClient) {
+      return res.status(503).json({
+        success: false,
+        message: 'Google authentication is not configured on the server.',
+      });
+    }
+
+    if (!credential) {
+      return res.status(400).json({
+        success: false,
+        message: 'Google identity token is required.',
+      });
+    }
+
+    let payload;
+    try {
+      const ticket = await googleClient.verifyIdToken({
+        idToken: credential,
+        audience: process.env.GOOGLE_CLIENT_ID,
+      });
+      payload = ticket.getPayload();
+    } catch (verifyErr) {
+      return res.status(401).json({
+        success: false,
+        message: 'Google authentication could not be verified. Please try again.',
+      });
+    }
+
+    if (!payload || !payload.email || !payload.email_verified) {
+      return res.status(400).json({
+        success: false,
+        message: 'A verified Google email address is required.',
+      });
+    }
+
+    const normalizedEmail = payload.email.toLowerCase().trim();
+    let user = await User.findOne({
+      $or: [{ email: normalizedEmail }, { googleId: payload.sub }],
+    });
+
+    if (user) {
+      if (user.role === 'driver' && user.approvalStatus && user.approvalStatus !== 'approved') {
+        return res.status(403).json({
+          success: false,
+          message:
+            user.approvalStatus === 'pending'
+              ? 'Your driver access request is pending administrator approval.'
+              : `Your driver access request was rejected.${user.approvalReason ? ` Reason: ${user.approvalReason}` : ''}`,
+        });
+      }
+
+      if (role && user.role !== role && user.role !== 'superadmin') {
+        return res.status(403).json({
+          success: false,
+          message: `Account is registered as '${user.role}', not '${role}'. Please select the '${user.role}' tab to sign in.`,
+        });
+      }
+
+      // Activate unverified local student if they verify ownership via Google
+      if (user.role === 'student' && !user.emailVerified) {
+        user.emailVerified = true;
+        user.isActive = true;
+      }
+
+      if (!user.isActive) {
+        return res.status(403).json({
+          success: false,
+          message: 'Your account has been deactivated. Please contact the administrator.',
+        });
+      }
+
+      if (!user.googleId) user.googleId = payload.sub;
+      if (!user.avatar && payload.picture) user.avatar = payload.picture;
+      if (user.authProvider === 'local') user.authProvider = 'both';
+      user.lastLogin = new Date();
+      await user.save();
+
+      const token = generateToken(user);
+      const profile = await fetchUserProfile(user);
+
+      return res.status(200).json({
+        success: true,
+        message: 'Signed in with Google successfully.',
+        token,
+        user: formatUserResponse(user),
+        profile,
+      });
+    }
+
+    // New user registration via Google
+    if (role === 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Administrator accounts cannot be self-registered. Please contact your system administrator.',
+      });
+    }
+
+    if (role === 'driver') {
+      return res.status(403).json({
+        success: false,
+        message: 'No approved driver account found for this email. Please submit a Driver Registration request for administrator approval.',
+      });
+    }
+
+    if (!collegeId) {
+      return res.status(200).json({
+        success: true,
+        needsCollegeSelection: true,
+        googleProfile: {
+          email: normalizedEmail,
+          fullName: payload.name || normalizedEmail.split('@')[0],
+          avatar: payload.picture || '',
+        },
+        message: 'Please select your college to complete student registration.',
+      });
+    }
+
+    const college = await College.findOne({ _id: collegeId, status: 'approved', isActive: { $ne: false } });
+    if (!college) {
+      return res.status(400).json({
+        success: false,
+        message: 'Selected college is invalid or inactive.',
+      });
+    }
+
+    user = new User({
+      fullName: payload.name || normalizedEmail.split('@')[0],
+      email: normalizedEmail,
+      googleId: payload.sub,
+      authProvider: 'google',
+      role: 'student',
+      collegeId: college._id,
+      collegeName: college.collegeName,
+      avatar: payload.picture || '',
+      emailVerified: true,
+      approvalStatus: 'approved',
+      isActive: true,
+      lastLogin: new Date(),
+    });
+    await user.save();
+
+    await Student.create({
+      user: user._id,
+      collegeId: college._id,
+    });
+
+    const token = generateToken(user);
+    const profile = await fetchUserProfile(user);
+
+    return res.status(201).json({
+      success: true,
+      message: 'Student account registered and signed in with Google.',
+      token,
+      user: formatUserResponse(user),
+      profile,
+    });
+  } catch (error) {
+    console.error('Google Auth error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Google authentication failed. Please try again.',
+    });
+  }
+};
+
+/**
  * Get current authenticated user
  * GET /api/auth/me
  */
 exports.getMe = async (req, res) => {
   try {
     const user = req.user;
-    let profileData = null;
-
-    if (user.role === 'student') {
-      profileData = await Student.findOne({ user: user._id })
-        .populate({
-          path: 'assignedBus',
-          populate: [{ path: 'assignedDriver', populate: { path: 'user', select: 'fullName mobileNumber email' } }],
-        })
-        .populate({
-          path: 'assignedRoute',
-          populate: { path: 'stops.stop' },
-        })
-        .populate('assignedStop');
-    } else if (user.role === 'driver') {
-      profileData = await Driver.findOne({ user: user._id })
-        .populate({
-          path: 'assignedBus',
-          populate: {
-            path: 'assignedRoute',
-            populate: { path: 'stops.stop' },
-          },
-        })
-        .populate({
-          path: 'currentTrip',
-          populate: { path: 'route', populate: { path: 'stops.stop' } },
-        });
-    }
+    const profileData = await fetchUserProfile(user);
 
     return res.status(200).json({
       success: true,
-      user,
+      user: formatUserResponse(user),
       profile: profileData,
     });
   } catch (error) {
@@ -158,12 +658,12 @@ exports.getMe = async (req, res) => {
 };
 
 /**
- * Change Password
+ * Change Password (authenticated) - invalidates older sessions and returns a new token
  * POST /api/auth/change-password
  */
 exports.changePassword = async (req, res) => {
   try {
-    const { currentPassword, newPassword } = req.body;
+    const { currentPassword, newPassword, confirmPassword } = req.body;
     if (!currentPassword || !newPassword) {
       return res.status(400).json({
         success: false,
@@ -171,27 +671,41 @@ exports.changePassword = async (req, res) => {
       });
     }
 
-    if (newPassword.length < 6) {
+    if (confirmPassword !== undefined && newPassword !== confirmPassword) {
       return res.status(400).json({
         success: false,
-        message: 'New password must be at least 6 characters.',
+        message: 'New password and confirm password do not match.',
       });
+    }
+
+    const strength = validatePasswordStrength(newPassword);
+    if (!strength.valid) {
+      return res.status(400).json({ success: false, message: strength.message });
     }
 
     const user = await User.findById(req.user._id);
-    const isMatch = await user.comparePassword(currentPassword);
-    if (!isMatch) {
-      return res.status(400).json({
-        success: false,
-        message: 'Current password does not match.',
-      });
+    if (user.password) {
+      const isMatch = await user.comparePassword(currentPassword);
+      if (!isMatch) {
+        return res.status(400).json({
+          success: false,
+          message: 'Current password does not match.',
+        });
+      }
     }
 
     user.password = newPassword;
+    if (user.authProvider === 'google') {
+      user.authProvider = 'both';
+    }
+    user.tokenVersion = (user.tokenVersion || 0) + 1;
     await user.save();
+
+    const token = generateToken(user);
 
     return res.status(200).json({
       success: true,
+      token,
       message: 'Password updated successfully.',
     });
   } catch (error) {
@@ -203,40 +717,46 @@ exports.changePassword = async (req, res) => {
 };
 
 /**
- * Forgot Password
+ * Forgot Password - Step 1: Send OTP to registered email
  * POST /api/auth/forgot-password
  */
 exports.forgotPassword = async (req, res) => {
   try {
     const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ success: false, message: 'Email is required.' });
+    if (!validateEmail(email)) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid registered email address.' });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = await User.findOne({ email: normalizedEmail });
+
     if (!user) {
-      // Do not reveal email existence
       return res.status(200).json({
         success: true,
-        message: 'If the email is registered, password reset instructions have been sent.',
+        message: 'If this email is registered, a password reset OTP has been sent.',
       });
     }
 
-    const resetToken = crypto.randomBytes(20).toString('hex');
-    user.resetPasswordToken = crypto.createHash('sha256').update(resetToken).digest('hex');
-    user.resetPasswordExpires = Date.now() + 30 * 60 * 1000; // 30 minutes
-    await user.save();
-
-    await sendEmail({
-      to: user.email,
-      subject: 'Password Reset Request',
-      text: `You have requested to reset your password. Use the following reset token: ${resetToken}\nThis token is valid for 30 minutes.`,
+    const otpRes = await createAndSendOtp({
+      email: normalizedEmail,
+      mobileNumber: user.mobileNumber || null,
+      purpose: 'password_reset',
+      userName: user.fullName,
     });
+
+    if (!otpRes.success) {
+      return res.status(otpRes.status || 502).json({
+        success: false,
+        retryAfterSeconds: otpRes.retryAfterSeconds,
+        message: otpRes.message,
+      });
+    }
 
     return res.status(200).json({
       success: true,
-      message: 'If the email is registered, password reset instructions have been sent.',
-      demoToken: resetToken, // Provided for instant demo testing
+      expiryMinutes: otpRes.expiryMinutes,
+      cooldownSeconds: otpRes.cooldownSeconds,
+      message: 'If this email is registered, a password reset OTP has been sent.',
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -244,29 +764,93 @@ exports.forgotPassword = async (req, res) => {
 };
 
 /**
- * Reset Password
+ * Forgot Password - Step 2: Verify OTP before displaying new password form
+ * POST /api/auth/verify-reset-otp
+ */
+exports.verifyResetOtp = async (req, res) => {
+  try {
+    const { email, otp } = req.body;
+    if (!validateEmail(email) || !otp) {
+      return res.status(400).json({ success: false, message: 'Email and OTP are required.' });
+    }
+
+    const verifyRes = await verifyOtp({
+      email,
+      otp,
+      purpose: 'password_reset',
+      markUsed: false,
+    });
+
+    if (!verifyRes.success) {
+      return res.status(verifyRes.status || 400).json({
+        success: false,
+        message: verifyRes.message,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'OTP verified. You can now set a new password.',
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Forgot Password - Step 3: Reset Password using verified OTP
  * POST /api/auth/reset-password
  */
 exports.resetPassword = async (req, res) => {
   try {
-    const { token, newPassword } = req.body;
-    if (!token || !newPassword) {
-      return res.status(400).json({ success: false, message: 'Token and new password are required.' });
+    const { email, otp, newPassword, confirmPassword } = req.body;
+
+    if (!validateEmail(email) || !otp || !newPassword || !confirmPassword) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email, OTP, new password, and confirm password are all required.',
+      });
     }
 
-    const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
-    const user = await User.findOne({
-      resetPasswordToken: hashedToken,
-      resetPasswordExpires: { $gt: Date.now() },
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({
+        success: false,
+        message: 'New password and confirm password must match.',
+      });
+    }
+
+    const strength = validatePasswordStrength(newPassword);
+    if (!strength.valid) {
+      return res.status(400).json({ success: false, message: strength.message });
+    }
+
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = await User.findOne({ email: normalizedEmail });
+    if (!user) {
+      return res.status(400).json({ success: false, message: 'Invalid password reset request.' });
+    }
+
+    const verifyRes = await verifyOtp({
+      email: normalizedEmail,
+      otp,
+      purpose: 'password_reset',
+      markUsed: true,
+      requireAlreadyVerified: true,
     });
 
-    if (!user) {
-      return res.status(400).json({ success: false, message: 'Invalid or expired password reset token.' });
+    if (!verifyRes.success) {
+      return res.status(verifyRes.status || 400).json({
+        success: false,
+        message: verifyRes.message,
+      });
     }
 
     user.password = newPassword;
-    user.resetPasswordToken = undefined;
-    user.resetPasswordExpires = undefined;
+    if (user.authProvider === 'google') {
+      user.authProvider = 'both';
+    }
+    user.emailVerified = true;
+    user.tokenVersion = (user.tokenVersion || 0) + 1;
     await user.save();
 
     return res.status(200).json({
@@ -276,4 +860,15 @@ exports.resetPassword = async (req, res) => {
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
+};
+
+/**
+ * Logout handler (client clears token; endpoint confirms session signout)
+ * POST /api/auth/logout
+ */
+exports.logout = async (req, res) => {
+  return res.status(200).json({
+    success: true,
+    message: 'Logged out successfully.',
+  });
 };

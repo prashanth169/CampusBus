@@ -31,12 +31,44 @@ const stopSchema = new mongoose.Schema(
       min: -180,
       max: 180,
     },
+    bearing: {
+      type: Number,
+      min: 0,
+      max: 360,
+      default: null,
+    },
     address: {
       type: String,
       trim: true,
       default: '',
     },
     landmark: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    createdByCollege: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'College',
+      default: null,
+      index: true,
+    },
+    createdByUser: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    isShared: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+    verificationStatus: {
+      type: String,
+      enum: ['verified', 'needs_manual_verification'],
+      default: 'needs_manual_verification',
+    },
+    verificationNote: {
       type: String,
       trim: true,
       default: '',
