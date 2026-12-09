@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { driverAPI, tripAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import { Link, useNavigate } from 'react-router-dom';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import {
   Bus,
   Radio,
@@ -15,6 +16,8 @@ import {
   Phone,
   ShieldAlert,
   ArrowRight,
+  Navigation,
+  MapPin,
 } from 'lucide-react';
 
 export default function DriverDashboard() {
@@ -88,11 +91,7 @@ export default function DriverDashboard() {
   };
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
-      </div>
-    );
+    return <LoadingSpinner fullScreen size="lg" label="Loading driver dashboard..." />;
   }
 
   const bus = data?.bus;
@@ -100,6 +99,15 @@ export default function DriverDashboard() {
   const activeTrip = data?.activeTrip;
   const students = data?.students || [];
   const recentTrips = data?.recentTrips || [];
+  const routeStops = (route?.stops || []).slice().sort((a, b) => a.order - b.order);
+  const nextStopObj = routeStops.find(
+    (s) =>
+      String(s.stop?._id) === String(activeTrip?.nextStop?.stopId) ||
+      s.stop?.name === activeTrip?.nextStop?.name
+  )?.stop;
+  const nextStopNavUrl = nextStopObj
+    ? `https://www.google.com/maps/dir/?api=1&destination=${nextStopObj.latitude},${nextStopObj.longitude}&travelmode=driving`
+    : null;
 
   return (
     <div className="space-y-6">
@@ -135,8 +143,14 @@ export default function DriverDashboard() {
               disabled={actionLoading || !bus}
               className="px-5 py-2.5 bg-campus-navy hover:bg-campus-royal text-white text-xs font-bold rounded-xl transition shadow-sm flex items-center gap-2 disabled:opacity-50"
             >
-              <Play className="w-4 h-4" />
-              {actionLoading ? 'Initializing...' : 'Start Morning Trip'}
+              {actionLoading ? (
+                <LoadingSpinner size="xs" color="white" inline label="Starting Trip..." />
+              ) : (
+                <>
+                  <Play className="w-4 h-4" />
+                  <span>Start Morning Trip</span>
+                </>
+              )}
             </button>
           )}
         </div>
@@ -163,14 +177,18 @@ export default function DriverDashboard() {
         </div>
 
         <div className="bg-white p-5 rounded-2xl border border-campus-border shadow-soft">
-          <span className="text-xs font-semibold text-campus-muted">Driver Safety Rating</span>
-          <div className="mt-2 text-xl font-bold text-amber-600">{data?.driver?.rating || 4.9} ★</div>
-          <p className="text-[11px] text-campus-muted mt-1">{data?.driver?.experienceYears || 5} Years Exp.</p>
+          <span className="text-xs font-semibold text-campus-muted">Scheduled Timings</span>
+          <div className="mt-2 text-base font-bold text-campus-navy">
+            {route?.morningPickupTime || '8:00 AM'} / {route?.eveningDepartureTime || '4:35 PM'}
+          </div>
+          <p className="text-[11px] text-campus-muted mt-1">
+            {activeTrip ? `Active: ${activeTrip.tripType?.replace('_', ' ')}` : 'Trip Not Started'}
+          </p>
         </div>
       </div>
 
-      {/* Active Trip Telemetry Card (if on trip) */}
-      {activeTrip && (
+      {/* Scheduled vs Active Trip Navigation Card */}
+      {activeTrip ? (
         <div className="bg-gradient-to-r from-campus-navy to-[#183963] text-white p-6 rounded-2xl shadow-card flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-400/20 text-emerald-300 border border-emerald-400/30 text-[11px] font-bold">
@@ -179,11 +197,29 @@ export default function DriverDashboard() {
             </div>
             <h2 className="text-lg font-bold text-white mt-1">Trip Active: {route?.name}</h2>
             <p className="text-xs text-slate-300">
-              Started at: {new Date(activeTrip.startTime).toLocaleTimeString()} • Next: {activeTrip.nextStop?.name || 'Next Stop'} (~{activeTrip.nextStop?.etaMinutes || 5} mins)
+              Started: {new Date(activeTrip.startTime).toLocaleTimeString()} • Next Stop:{' '}
+              <strong>{activeTrip.nextStop?.name || 'Next Stop'}</strong> (
+              {activeTrip.nextStop?.distanceMeters !== undefined
+                ? activeTrip.nextStop.distanceMeters < 1000
+                  ? `${activeTrip.nextStop.distanceMeters} m`
+                  : `${(activeTrip.nextStop.distanceMeters / 1000).toFixed(1)} km`
+                : 'Calculating'}
+              , ETA ~{activeTrip.nextStop?.etaMinutes ?? 5} min)
             </p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {nextStopNavUrl && (
+              <a
+                href={nextStopNavUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5"
+              >
+                <Navigation className="w-3.5 h-3.5" />
+                Directions to Next Stop
+              </a>
+            )}
             <Link
               to="/driver/tracking"
               className="px-4 py-2 bg-campus-royal hover:bg-campus-royal-hover text-white text-xs font-bold rounded-xl transition"
@@ -199,6 +235,29 @@ export default function DriverDashboard() {
               End Journey
             </button>
           </div>
+        </div>
+      ) : (
+        <div className="bg-slate-50 border border-campus-border rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700 text-[11px] font-bold">
+              <Clock className="w-3 h-3" />
+              Trip Not Started
+            </span>
+            <h2 className="text-sm font-bold text-campus-navy mt-1.5">
+              Scheduled Route: {route?.name || 'Not Assigned'}
+            </h2>
+            <p className="text-xs text-campus-muted mt-0.5">
+              Morning Pickup: <strong>{route?.morningPickupTime || '8:00 AM'}</strong> • Evening Return:{' '}
+              <strong>{route?.eveningDepartureTime || '4:35 PM'}</strong> • {routeStops.length} Stops
+            </p>
+          </div>
+          <Link
+            to="/driver/tracking"
+            className="px-4 py-2 bg-campus-navy hover:bg-campus-royal text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shrink-0"
+          >
+            <MapPin className="w-3.5 h-3.5" />
+            Open Trip & Navigation Console
+          </Link>
         </div>
       )}
 

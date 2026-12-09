@@ -332,6 +332,7 @@ export default function StopManagement() {
               initialAddress={editingStop?.address || ''}
               initialLat={editingStop?.latitude ?? null}
               initialLng={editingStop?.longitude ?? null}
+              existingStops={stops}
               onSave={handleSaveLocation}
               onCancel={() => setShowModal(false)}
               saving={saving}

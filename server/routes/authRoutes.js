@@ -15,6 +15,7 @@ router.post('/reset-password', authController.resetPassword);
 router.post('/logout', authenticate, authController.logout);
 
 router.get('/me', authenticate, authController.getMe);
+router.put('/profile', authenticate, authController.updateProfile);
 router.post('/change-password', authenticate, authController.changePassword);
 
 module.exports = router;

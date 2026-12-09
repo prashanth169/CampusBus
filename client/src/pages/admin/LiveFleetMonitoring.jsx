@@ -4,6 +4,7 @@ import { getSocket } from '../../services/socket';
 import { useAuth } from '../../context/AuthContext';
 import UniversalMap from '../../components/UniversalMap';
 import SearchableSelect from '../../components/SearchableSelect';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { Navigation, Bus, RefreshCw, Layers, Wifi, WifiOff, Clock } from 'lucide-react';
 
 export default function LiveFleetMonitoring() {
@@ -93,11 +94,7 @@ export default function LiveFleetMonitoring() {
   const onlineBusesCount = buses.filter((b) => b.deviceStatus === 'online').length;
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center py-24">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
-      </div>
-    );
+    return <LoadingSpinner fullScreen size="lg" label="Loading live fleet map..." />;
   }
 
   return (

@@ -3,6 +3,7 @@ import { analyticsAPI, collegeAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import { useAuth } from '../../context/AuthContext';
 import SearchableSelect from '../../components/SearchableSelect';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { Link } from 'react-router-dom';
 import {
   Users,
@@ -72,11 +73,7 @@ export default function AdminDashboard() {
   };
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center py-24">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
-      </div>
-    );
+    return <LoadingSpinner fullScreen size="lg" label="Loading fleet overview..." />;
   }
 
   const kpis = [

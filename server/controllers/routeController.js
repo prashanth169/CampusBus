@@ -4,20 +4,80 @@ const Stop = require('../models/Stop');
 const Bus = require('../models/Bus');
 const Student = require('../models/Student');
 const College = require('../models/College');
-const { calculateRoadRoute } = require('../services/routingService');
+const { calculateRoadRoute, alignStopsToMainRoadAndDirections } = require('../services/routingService');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
-async function syncRouteStops(routeId, collegeId, stopsPayload) {
+async function buildBidirectionalRoutePaths(orderedWaypoints, forceRealignStops = false) {
+  const plainPoints = orderedWaypoints.map((w) => (typeof w.toObject === 'function' ? w.toObject() : w));
+  const alignedList = await alignStopsToMainRoadAndDirections(plainPoints);
+  const alignedMap = new Map(alignedList.filter((a) => a.stopId).map((a) => [String(a.stopId), a]));
+
+  // Persist directional & snapped metadata onto Stop records when missing or explicitly requested
+  for (let i = 0; i < orderedWaypoints.length; i += 1) {
+    const wp = orderedWaypoints[i];
+    const aligned = alignedList[i];
+    if (!wp || !aligned || !wp._id) continue;
+
+    const shouldUpdateStop =
+      forceRealignStops ||
+      !wp.onwardCoordinates?.latitude ||
+      !wp.returnCoordinates?.latitude;
+
+    if (shouldUpdateStop && typeof wp.save === 'function') {
+      if (!wp.originalCoordinates?.latitude) {
+        wp.originalCoordinates = aligned.originalCoordinates;
+      }
+      wp.onwardCoordinates = aligned.onwardCoordinates;
+      wp.returnCoordinates = aligned.returnCoordinates;
+      if (aligned.bearing !== null && wp.bearing === null) {
+        wp.bearing = aligned.bearing;
+      }
+      if (aligned.needsManualReview) {
+        wp.needsManualReview = true;
+        wp.reviewReason = aligned.reviewReason;
+      }
+      await wp.save().catch(() => {});
+    }
+  }
+
+  const enrichedWaypoints = plainPoints.map((w, idx) => {
+    const aligned = alignedList[idx];
+    if (!aligned) return w;
+    return {
+      ...w,
+      onwardCoordinates: w.onwardCoordinates?.latitude ? w.onwardCoordinates : aligned.onwardCoordinates,
+      returnCoordinates: w.returnCoordinates?.latitude ? w.returnCoordinates : aligned.returnCoordinates,
+      bearing: Number.isFinite(w.bearing) ? w.bearing : aligned.bearing,
+    };
+  });
+
+  const onwardCalc = await calculateRoadRoute(enrichedWaypoints, { direction: 'onward' });
+  const returnCalc = await calculateRoadRoute(enrichedWaypoints.slice().reverse(), { direction: 'return' });
+
+  return { onwardCalc, returnCalc, alignedList, alignedMap };
+}
+
+async function syncRouteStops(routeId, collegeId, stopsPayload, alignedMap = new Map()) {
   await RouteStop.deleteMany({ route: routeId });
   if (!Array.isArray(stopsPayload) || stopsPayload.length === 0) return;
 
-  const docs = stopsPayload.map((item, idx) => ({
-    route: routeId,
-    stop: item.stop?._id || item.stop,
-    collegeId: collegeId || null,
-    order: item.order || idx + 1,
-    scheduledTimeOffsetMinutes: item.scheduledTimeOffsetMinutes || 0,
-  }));
+  const docs = stopsPayload.map((item, idx) => {
+    const stopIdStr = String(item.stop?._id || item.stop);
+    const aligned = alignedMap.get(stopIdStr);
+    return {
+      route: routeId,
+      stop: item.stop?._id || item.stop,
+      collegeId: collegeId || null,
+      order: item.order || idx + 1,
+      direction: 'both',
+      effectiveLatitude: aligned?.onwardCoordinates?.latitude || null,
+      effectiveLongitude: aligned?.onwardCoordinates?.longitude || null,
+      roadSegmentId: aligned?.onwardCoordinates?.roadSegmentId || '',
+      roadName: aligned?.onwardCoordinates?.roadName || '',
+      snapped: Boolean(aligned?.onwardCoordinates?.snapped),
+      scheduledTimeOffsetMinutes: item.scheduledTimeOffsetMinutes || 0,
+    };
+  });
   await RouteStop.insertMany(docs);
 }
 
@@ -36,6 +96,22 @@ exports.getAllRoutes = async (req, res) => {
         return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
       }
       query.collegeId = scopeCollegeId;
+    } else if (req.user?.role === 'student' || req.user?.role === 'driver') {
+      let userCollegeId = req.user.collegeId;
+      if (!userCollegeId && req.user.role === 'student') {
+        const stu = await Student.findOne({ user: req.user._id }).select('collegeId').lean();
+        userCollegeId = stu?.collegeId || null;
+      }
+      if (!userCollegeId) {
+        return res.status(403).json({ success: false, message: 'Your account is not linked to a college.' });
+      }
+      if (qCollegeId && String(qCollegeId) !== String(userCollegeId)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied: You can only view routes belonging to your college.',
+        });
+      }
+      query.collegeId = userCollegeId;
     } else if (qCollegeId) {
       query.collegeId = qCollegeId;
     }
@@ -137,6 +213,13 @@ exports.getRouteById = async (req, res) => {
 
     if (req.user?.role === 'admin' && !assertCollegeAccess(req, route.collegeId?._id || route.collegeId)) {
       return res.status(403).json({ success: false, message: 'Forbidden: Route belongs to another college.' });
+    }
+
+    if ((req.user?.role === 'student' || req.user?.role === 'driver') && req.user.collegeId) {
+      const routeCollege = route.collegeId?._id || route.collegeId;
+      if (routeCollege && String(routeCollege) !== String(req.user.collegeId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Route belongs to another college.' });
+      }
     }
 
     route.stops.sort((a, b) => a.order - b.order);
@@ -255,20 +338,38 @@ exports.createRoute = async (req, res) => {
     let legDurations = [];
     let distanceKm = 0;
     let estimatedDurationMinutes = 0;
+    let returnRoadGeometry = [];
+    let returnLegDistances = [];
+    let returnLegDurations = [];
+    let returnDistanceKm = 0;
+    let returnEstimatedDurationMinutes = 0;
+    let uturnCount = 0;
+    let routingWarnings = [];
+    let alignedMap = new Map();
     let routingStatus = 'ok';
     let routingError = '';
 
     if (orderedWaypoints.length >= 2) {
-      const calc = await calculateRoadRoute(orderedWaypoints);
-      if (calc.success) {
-        roadGeometry = calc.roadGeometry;
-        legDistances = calc.legDistances;
-        legDurations = calc.legDurations;
-        distanceKm = calc.distanceKm;
-        estimatedDurationMinutes = calc.estimatedDurationMinutes;
+      const { onwardCalc, returnCalc, alignedMap: aMap } = await buildBidirectionalRoutePaths(orderedWaypoints, true);
+      alignedMap = aMap;
+      if (onwardCalc.success) {
+        roadGeometry = onwardCalc.roadGeometry;
+        legDistances = onwardCalc.legDistances;
+        legDurations = onwardCalc.legDurations;
+        distanceKm = onwardCalc.distanceKm;
+        estimatedDurationMinutes = onwardCalc.estimatedDurationMinutes;
+        uturnCount = onwardCalc.uturnCount || 0;
+        routingWarnings = onwardCalc.routingWarnings || [];
       } else {
         routingStatus = 'error';
-        routingError = calc.error;
+        routingError = onwardCalc.error;
+      }
+      if (returnCalc?.success) {
+        returnRoadGeometry = returnCalc.roadGeometry;
+        returnLegDistances = returnCalc.legDistances;
+        returnLegDurations = returnCalc.legDurations;
+        returnDistanceKm = returnCalc.distanceKm;
+        returnEstimatedDurationMinutes = returnCalc.estimatedDurationMinutes;
       }
     }
 
@@ -290,6 +391,13 @@ exports.createRoute = async (req, res) => {
       roadGeometry,
       legDistances,
       legDurations,
+      returnRoadGeometry,
+      returnLegDistances,
+      returnLegDurations,
+      returnDistanceKm,
+      returnEstimatedDurationMinutes,
+      uturnCount,
+      routingWarnings,
       routingStatus,
       routingError,
       distanceKm,
@@ -297,7 +405,7 @@ exports.createRoute = async (req, res) => {
     });
 
     await route.save();
-    await syncRouteStops(route._id, college._id, orderedStopsInput);
+    await syncRouteStops(route._id, college._id, orderedStopsInput, alignedMap);
     await route.populate('collegeId', 'collegeName code location');
     await route.populate('stops.stop');
 
@@ -394,26 +502,38 @@ exports.updateRoute = async (req, res) => {
         };
       }
 
+      let alignedMap = new Map();
       if (orderedWaypoints.length >= 2) {
-        const calc = await calculateRoadRoute(orderedWaypoints);
-        if (calc.success) {
-          route.roadGeometry = calc.roadGeometry;
-          route.distanceKm = calc.distanceKm;
-          route.estimatedDurationMinutes = calc.estimatedDurationMinutes;
-          route.legDistances = calc.legDistances;
-          route.legDurations = calc.legDurations;
+        const { onwardCalc, returnCalc, alignedMap: aMap } = await buildBidirectionalRoutePaths(orderedWaypoints, true);
+        alignedMap = aMap;
+        if (onwardCalc.success) {
+          route.roadGeometry = onwardCalc.roadGeometry;
+          route.distanceKm = onwardCalc.distanceKm;
+          route.estimatedDurationMinutes = onwardCalc.estimatedDurationMinutes;
+          route.legDistances = onwardCalc.legDistances;
+          route.legDurations = onwardCalc.legDurations;
+          route.uturnCount = onwardCalc.uturnCount || 0;
+          route.routingWarnings = onwardCalc.routingWarnings || [];
           route.routingStatus = 'ok';
           route.routingError = '';
         } else {
           route.roadGeometry = [];
           route.routingStatus = 'error';
-          route.routingError = calc.error;
+          route.routingError = onwardCalc.error;
+        }
+        if (returnCalc?.success) {
+          route.returnRoadGeometry = returnCalc.roadGeometry;
+          route.returnLegDistances = returnCalc.legDistances;
+          route.returnLegDurations = returnCalc.legDurations;
+          route.returnDistanceKm = returnCalc.distanceKm;
+          route.returnEstimatedDurationMinutes = returnCalc.estimatedDurationMinutes;
         }
       } else {
         route.roadGeometry = [];
+        route.returnRoadGeometry = [];
       }
 
-      await syncRouteStops(route._id, route.collegeId, orderedStopsInput);
+      await syncRouteStops(route._id, route.collegeId, orderedStopsInput, alignedMap);
     }
 
     await route.save();
@@ -454,31 +574,51 @@ exports.recalculateRoadRoute = async (req, res) => {
       .map((s) => s.stop)
       .filter(Boolean);
 
-    const calc = await calculateRoadRoute(orderedWaypoints);
-    if (calc.success) {
-      route.roadGeometry = calc.roadGeometry;
-      route.distanceKm = calc.distanceKm;
-      route.estimatedDurationMinutes = calc.estimatedDurationMinutes;
-      route.legDistances = calc.legDistances;
-      route.legDurations = calc.legDurations;
+    const { onwardCalc, returnCalc, alignedMap } = await buildBidirectionalRoutePaths(
+      orderedWaypoints,
+      Boolean(req.body?.realignStops !== false)
+    );
+    if (onwardCalc.success) {
+      route.roadGeometry = onwardCalc.roadGeometry;
+      route.distanceKm = onwardCalc.distanceKm;
+      route.estimatedDurationMinutes = onwardCalc.estimatedDurationMinutes;
+      route.legDistances = onwardCalc.legDistances;
+      route.legDurations = onwardCalc.legDurations;
+      route.uturnCount = onwardCalc.uturnCount || 0;
+      route.routingWarnings = onwardCalc.routingWarnings || [];
       route.routingStatus = 'ok';
       route.routingError = '';
+
+      if (returnCalc?.success) {
+        route.returnRoadGeometry = returnCalc.roadGeometry;
+        route.returnLegDistances = returnCalc.legDistances;
+        route.returnLegDurations = returnCalc.legDurations;
+        route.returnDistanceKm = returnCalc.distanceKm;
+        route.returnEstimatedDurationMinutes = returnCalc.estimatedDurationMinutes;
+      }
+
+      const stopsSyncInput = (route.stops || []).map((s) => ({
+        stop: s.stop?._id || s.stop,
+        order: s.order,
+        scheduledTimeOffsetMinutes: s.scheduledTimeOffsetMinutes,
+      }));
+      await syncRouteStops(route._id, route.collegeId, stopsSyncInput, alignedMap);
       await route.save();
 
       return res.status(200).json({
         success: true,
-        message: 'Road path recalculated successfully.',
+        message: 'Road path and directional stop coordinates recalculated successfully.',
         route,
       });
     } else {
       route.roadGeometry = [];
       route.routingStatus = 'error';
-      route.routingError = calc.error;
+      route.routingError = onwardCalc.error;
       await route.save();
 
       return res.status(422).json({
         success: false,
-        message: calc.error,
+        message: onwardCalc.error,
         route,
       });
     }

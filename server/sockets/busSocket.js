@@ -31,7 +31,6 @@ module.exports = function initializeSockets(io) {
     // Join bus room for tracking
     socket.on('join_bus', async (busId) => {
       if (!busId) return;
-      socket.join(`bus_${busId}`);
 
       try {
         const isStudent = !socket.user || socket.user.role === 'student';
@@ -45,23 +44,39 @@ module.exports = function initializeSockets(io) {
             populate: { path: 'stops.stop' },
           });
 
-        if (bus) {
-          const activeTrip = await Trip.findOne({
-            bus: bus._id,
-            status: { $in: ['in_progress', 'delayed'] },
-          }).populate({ path: 'route', populate: { path: 'stops.stop' } });
+        if (!bus) return;
 
-          socket.emit('bus_current_status', {
-            busId: bus._id,
-            busNumber: bus.busNumber,
-            status: bus.status,
-            deviceStatus: bus.deviceStatus,
-            location: bus.currentLocation,
-            driver: bus.assignedDriver,
-            route: bus.assignedRoute,
-            trip: activeTrip,
+        if (
+          socket.user &&
+          ['student', 'driver', 'admin'].includes(socket.user.role) &&
+          socket.user.collegeId &&
+          bus.collegeId &&
+          String(bus.collegeId) !== String(socket.user.collegeId)
+        ) {
+          socket.emit('socket_error', {
+            message: 'Forbidden: You cannot track a bus belonging to another college.',
           });
+          return;
         }
+
+        socket.join(`bus_${busId}`);
+
+        const activeTrip = await Trip.findOne({
+          bus: bus._id,
+          status: { $in: ['in_progress', 'delayed'] },
+        }).populate({ path: 'route', populate: { path: 'stops.stop' } });
+
+        socket.emit('bus_current_status', {
+          busId: bus._id,
+          busNumber: bus.busNumber,
+          status: bus.status,
+          tripStarted: Boolean(activeTrip),
+          deviceStatus: activeTrip ? bus.deviceStatus : 'offline',
+          location: activeTrip ? bus.currentLocation : null,
+          driver: bus.assignedDriver,
+          route: bus.assignedRoute,
+          trip: activeTrip,
+        });
       } catch (e) {
         console.error('Error fetching bus status on join:', e.message);
       }
@@ -119,13 +134,25 @@ module.exports = function initializeSockets(io) {
 
         if (trip.route?.stops?.length > 0) {
           const sortedStops = trip.route.stops.slice().sort((a, b) => a.order - b.order);
+          const isReturn = trip.tripType === 'evening_drop';
           const nextStopInfo = determineNextStop(
             Number(latitude),
             Number(longitude),
             sortedStops,
             Number(speed),
-            trip.route.legDistances || [],
-            trip.route.legDurations || []
+            isReturn && trip.route.returnLegDistances?.length
+              ? trip.route.returnLegDistances
+              : trip.route.legDistances || [],
+            isReturn && trip.route.returnLegDurations?.length
+              ? trip.route.returnLegDurations
+              : trip.route.legDurations || [],
+            {
+              direction: isReturn ? 'return' : 'onward',
+              roadGeometry:
+                isReturn && trip.route.returnRoadGeometry?.length
+                  ? trip.route.returnRoadGeometry
+                  : trip.route.roadGeometry || [],
+            }
           );
           if (nextStopInfo) {
             trip.nextStop = {

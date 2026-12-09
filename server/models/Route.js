@@ -110,6 +110,34 @@ const routeSchema = new mongoose.Schema(
       type: [Number], // Meters per consecutive stop leg
       default: [],
     },
+    returnRoadGeometry: {
+      type: [[Number]], // Opposite-carriageway return trip road geometry
+      default: [],
+    },
+    returnLegDurations: {
+      type: [Number],
+      default: [],
+    },
+    returnLegDistances: {
+      type: [Number],
+      default: [],
+    },
+    returnDistanceKm: {
+      type: Number,
+      default: 0,
+    },
+    returnEstimatedDurationMinutes: {
+      type: Number,
+      default: 0,
+    },
+    uturnCount: {
+      type: Number,
+      default: 0,
+    },
+    routingWarnings: {
+      type: [String],
+      default: [],
+    },
     routingStatus: {
       type: String,
       enum: ['ok', 'error'],

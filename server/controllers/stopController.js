@@ -2,7 +2,13 @@ const Stop = require('../models/Stop');
 const Student = require('../models/Student');
 const Route = require('../models/Route');
 const RouteStop = require('../models/RouteStop');
-const { geocodeHyderabadPlace, reverseGeocodeCoordinates, calculateRoadRoute } = require('../services/routingService');
+const {
+  geocodeHyderabadPlace,
+  reverseGeocodeCoordinates,
+  calculateRoadRoute,
+  snapCoordinateToRoad,
+  alignStopsToMainRoadAndDirections,
+} = require('../services/routingService');
 const { calculateDistanceMeters } = require('../services/geoService');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
@@ -167,18 +173,37 @@ exports.createStop = async (req, res) => {
 
     const ownerCollegeId = resolveAdminCollegeScope(req, bodyCollegeId);
 
+    const roadSnaps = await snapCoordinateToRoad(lat, lng, null, 2);
+    const topSnap = roadSnaps[0] || null;
+    const snapDist = topSnap ? topSnap.distanceMeters : 0;
+
     const stop = new Stop({
       name: trimmedName,
       area: (area || trimmedName).trim(),
       city: 'Hyderabad, Telangana',
       latitude: lat,
       longitude: lng,
+      originalCoordinates: { latitude: lat, longitude: lng },
+      onwardCoordinates: req.body.onwardCoordinates || {
+        latitude: topSnap && snapDist <= 120 ? topSnap.latitude : lat,
+        longitude: topSnap && snapDist <= 120 ? topSnap.longitude : lng,
+        snapped: Boolean(topSnap && snapDist > 2 && snapDist <= 120),
+        roadSegmentId: topSnap?.roadSegmentId || '',
+        roadName: topSnap?.roadName || '',
+        distanceFromOriginalM: snapDist,
+        status: topSnap && snapDist <= 85 ? 'snapped' : 'needs_review',
+      },
       address: (address || `${trimmedName}, Hyderabad, Telangana`).trim(),
       landmark: landmark || '',
       createdByCollege: ownerCollegeId || null,
       createdByUser: req.user?._id || null,
       isShared: true,
-      verificationStatus: verificationStatus || 'needs_manual_verification',
+      verificationStatus: verificationStatus || 'verified',
+      needsManualReview: Boolean(topSnap && snapDist > 85),
+      reviewReason:
+        topSnap && snapDist > 85
+          ? `Nearest road segment is ${snapDist}m from marker; verify stop position.`
+          : '',
     });
 
     await stop.save();
@@ -228,6 +253,24 @@ exports.updateStop = async (req, res) => {
     if (area !== undefined) stop.area = area.trim();
     if (latitude !== undefined) stop.latitude = Number(latitude);
     if (longitude !== undefined) stop.longitude = Number(longitude);
+    if (coordsChanged) {
+      stop.originalCoordinates = { latitude: stop.latitude, longitude: stop.longitude };
+      const roadSnaps = await snapCoordinateToRoad(stop.latitude, stop.longitude, stop.bearing || null, 2);
+      const topSnap = roadSnaps[0] || null;
+      const snapDist = topSnap ? topSnap.distanceMeters : 0;
+      stop.onwardCoordinates = {
+        latitude: topSnap && snapDist <= 120 ? topSnap.latitude : stop.latitude,
+        longitude: topSnap && snapDist <= 120 ? topSnap.longitude : stop.longitude,
+        bearing: stop.bearing || null,
+        snapped: Boolean(topSnap && snapDist > 2 && snapDist <= 120),
+        roadSegmentId: topSnap?.roadSegmentId || '',
+        roadName: topSnap?.roadName || '',
+        distanceFromOriginalM: snapDist,
+        status: topSnap && snapDist <= 85 ? 'snapped' : 'needs_review',
+      };
+    }
+    if (req.body.onwardCoordinates) stop.onwardCoordinates = req.body.onwardCoordinates;
+    if (req.body.returnCoordinates) stop.returnCoordinates = req.body.returnCoordinates;
     if (address !== undefined) stop.address = address.trim();
     if (landmark !== undefined) stop.landmark = landmark;
     if (isActive !== undefined) stop.isActive = isActive;

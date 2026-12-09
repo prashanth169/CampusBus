@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { driverAPI, tripAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import UniversalMap from '../../components/UniversalMap';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import {
   Radio,
   Play,
@@ -12,6 +13,9 @@ import {
   AlertTriangle,
   WifiOff,
   CheckCircle2,
+  MapPin,
+  ExternalLink,
+  Compass,
 } from 'lucide-react';
 
 export default function LiveLocationSharing() {
@@ -24,6 +28,8 @@ export default function LiveLocationSharing() {
   const [gpsError, setGpsError] = useState('');
   const [currentCoords, setCurrentCoords] = useState(null);
   const [lastEmittedTime, setLastEmittedTime] = useState(null);
+  const [upcomingStops, setUpcomingStops] = useState([]);
+  const [nextStopLive, setNextStopLive] = useState(null);
 
   // Modals
   const [showDelayModal, setShowDelayModal] = useState(false);
@@ -43,7 +49,17 @@ export default function LiveLocationSharing() {
 
   useEffect(() => {
     fetchData();
+    const socket = getSocket();
+    const onBusLoc = (loc) => {
+      if (busRef.current && String(loc.busId) === String(busRef.current._id)) {
+        if (loc.upcomingStops) setUpcomingStops(loc.upcomingStops);
+        if (loc.nextStop) setNextStopLive(loc.nextStop);
+      }
+    };
+    socket.on('bus_location_update', onBusLoc);
+
     return () => {
+      socket.off('bus_location_update', onBusLoc);
       stopGpsWatch();
     };
   }, []);
@@ -55,15 +71,21 @@ export default function LiveLocationSharing() {
         setData(res.data);
         activeTripRef.current = res.data.activeTrip;
         busRef.current = res.data.bus;
+        if (res.data.activeTrip?.nextStop) {
+          setNextStopLive(res.data.activeTrip.nextStop);
+        }
 
         const loc = res.data.bus?.currentLocation;
-        if (loc && typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
+        if (res.data.activeTrip && loc && typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
           setCurrentCoords(loc);
           setLastEmittedTime(loc.updatedAt ? new Date(loc.updatedAt) : null);
+        } else {
+          setCurrentCoords(null);
         }
 
         // Automatically start GPS tracking if a trip is active
         if (res.data.activeTrip && !watchIdRef.current) {
+          getSocket().emit('join_bus', res.data.bus?._id);
           startGpsWatch(res.data.activeTrip, res.data.bus);
         }
       }
@@ -74,7 +96,7 @@ export default function LiveLocationSharing() {
     }
   };
 
-  const emitLocation = (tripObj, busObj, lat, lng, spd = 0, hdg = 0, accuracy = 10) => {
+  const emitLocation = async (tripObj, busObj, lat, lng, spd = 0, hdg = 0, accuracy = 10) => {
     const socket = getSocket();
     if (!tripObj?._id || !busObj?._id) return;
 
@@ -89,7 +111,20 @@ export default function LiveLocationSharing() {
       timestamp: new Date(),
     };
 
-    socket.emit('driver_location_update', payload);
+    if (socket.connected) {
+      socket.emit('driver_location_update', payload);
+    } else {
+      // Reliable HTTP fallback if WebSocket drops
+      try {
+        const res = await tripAPI.updateLocation(tripObj._id, payload);
+        if (res.data?.data) {
+          if (res.data.data.upcomingStops) setUpcomingStops(res.data.data.upcomingStops);
+          if (res.data.data.nextStop) setNextStopLive(res.data.data.nextStop);
+        }
+      } catch (err) {
+        // Ignore transient network hiccup; next GPS interval retries
+      }
+    }
     setCurrentCoords({ latitude: lat, longitude: lng, speed: spd, heading: hdg, updatedAt: new Date() });
     setLastEmittedTime(new Date());
     setGpsError('');
@@ -222,11 +257,7 @@ export default function LiveLocationSharing() {
   };
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
-      </div>
-    );
+    return <LoadingSpinner fullScreen size="lg" label="Loading driver GPS console..." />;
   }
 
   const activeTrip = data?.activeTrip;
@@ -355,6 +386,88 @@ export default function LiveLocationSharing() {
         </div>
       )}
 
+      {/* Intelligent Driver Navigation & Next Stop Panel */}
+      {activeTrip ? (
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-campus-teal">
+                Next Scheduled Stop Navigation
+              </span>
+              <h3 className="text-base font-bold text-campus-navy mt-0.5">
+                {nextStopLive?.name || activeTrip.nextStop?.name || stops[0]?.stop?.name || 'Route Destination'}
+              </h3>
+              <p className="text-xs text-campus-muted mt-0.5">
+                Distance:{' '}
+                <strong className="text-campus-dark">
+                  {nextStopLive?.distanceMeters !== undefined
+                    ? nextStopLive.distanceMeters < 1000
+                      ? `${nextStopLive.distanceMeters} m`
+                      : `${(nextStopLive.distanceMeters / 1000).toFixed(2)} km`
+                    : 'Calculating...'}
+                </strong>{' '}
+                • Est. Arrival:{' '}
+                <strong className="text-campus-royal">{nextStopLive?.etaMinutes ?? 5} min</strong>
+                {upcomingStops[0]?.directionLabel ? ` • Bearing ${upcomingStops[0].directionLabel}` : ''}
+              </p>
+            </div>
+            {(() => {
+              const tgt =
+                upcomingStops[0] ||
+                stops.find((s) => s.stop?.name === (nextStopLive?.name || activeTrip.nextStop?.name))?.stop;
+              if (!tgt?.latitude || !tgt?.longitude) return null;
+              const navHref = `https://www.google.com/maps/dir/?api=1&destination=${tgt.latitude},${tgt.longitude}&travelmode=driving`;
+              return (
+                <a
+                  href={navHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition inline-flex items-center gap-1.5 self-start sm:self-center"
+                >
+                  <Compass className="w-4 h-4" />
+                  Directions to Next Stop
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              );
+            })()}
+          </div>
+
+          {upcomingStops.length > 0 && (
+            <div className="pt-3 border-t border-campus-border">
+              <div className="text-[11px] font-semibold text-campus-muted mb-2">
+                Remaining Stops ({upcomingStops.length})
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {upcomingStops.map((u, i) => (
+                  <div
+                    key={u.stopId || i}
+                    className={`px-3 py-1.5 rounded-xl border text-xs ${
+                      i === 0
+                        ? 'border-campus-teal bg-teal-50/70 text-teal-900 font-bold'
+                        : 'border-campus-border bg-slate-50 text-campus-dark'
+                    }`}
+                  >
+                    {u.order}. {u.name} • ~{u.etaMinutes}m
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="bg-slate-50 p-4 rounded-2xl border border-campus-border text-xs text-campus-muted flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-campus-royal shrink-0" />
+            <span>
+              <strong>Trip Not Started:</strong> Morning Pickup at{' '}
+              <strong className="text-campus-navy">{route?.morningPickupTime || '8:00 AM'}</strong> • Evening Return at{' '}
+              <strong className="text-campus-navy">{route?.eveningDepartureTime || '4:35 PM'}</strong>
+            </span>
+          </div>
+          <span className="text-[11px] font-semibold text-slate-500">Live GPS begins when you start the trip.</span>
+        </div>
+      )}
+
       {/* Hyderabad Road Map */}
       <UniversalMap
         busLocation={activeTrip && currentCoords ? currentCoords : null}
@@ -364,7 +477,7 @@ export default function LiveLocationSharing() {
         routingStatus={route?.routingStatus || 'ok'}
         routingError={route?.routingError || ''}
         busNumber={bus?.busNumber || 'VCE'}
-        nextStopName={activeTrip?.nextStop?.name}
+        nextStopName={activeTrip ? nextStopLive?.name || activeTrip?.nextStop?.name : ''}
         height="440px"
       />
 

@@ -1,6 +1,289 @@
 const axios = require('axios');
 
 const HYDERABAD_VIEWBOX = '78.15,17.65,78.75,17.15'; // West,North,East,South
+const EARTH_RADIUS_M = 6371000;
+
+const toRad = (deg) => (deg * Math.PI) / 180;
+const toDeg = (rad) => (rad * 180) / Math.PI;
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return EARTH_RADIUS_M * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function calculateBearingDeg(lat1, lng1, lat2, lng2) {
+  const phi1 = toRad(lat1);
+  const phi2 = toRad(lat2);
+  const dLambda = toRad(lng2 - lng1);
+  const y = Math.sin(dLambda) * Math.cos(phi2);
+  const x =
+    Math.cos(phi1) * Math.sin(phi2) -
+    Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+function destinationPoint(lat, lng, bearingDeg, distanceMeters) {
+  const angDist = distanceMeters / EARTH_RADIUS_M;
+  const brng = toRad(bearingDeg);
+  const phi1 = toRad(lat);
+  const lambda1 = toRad(lng);
+  const phi2 = Math.asin(
+    Math.sin(phi1) * Math.cos(angDist) +
+      Math.cos(phi1) * Math.sin(angDist) * Math.cos(brng)
+  );
+  const lambda2 =
+    lambda1 +
+    Math.atan2(
+      Math.sin(brng) * Math.sin(angDist) * Math.cos(phi1),
+      Math.cos(angDist) - Math.sin(phi1) * Math.sin(phi2)
+    );
+  return {
+    latitude: Number(toDeg(phi2).toFixed(6)),
+    longitude: Number(toDeg(lambda2).toFixed(6)),
+  };
+}
+
+/**
+ * Compute perpendicular distance and projected point from P onto segment A->B
+ */
+function projectOntoCorridor(pLat, pLng, aLat, aLng, bLat, bLng) {
+  const cosLat = Math.cos(toRad((aLat + bLat) / 2));
+  const ax = aLng * cosLat;
+  const ay = aLat;
+  const bx = bLng * cosLat;
+  const by = bLat;
+  const px = pLng * cosLat;
+  const py = pLat;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-12) {
+    return { latitude: pLat, longitude: pLng, offsetMeters: 0 };
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const projLat = ay + t * dy;
+  const projLng = (ax + t * dx) / cosLat;
+  const offsetMeters = Math.round(haversineMeters(pLat, pLng, projLat, projLng));
+  return {
+    latitude: Number(projLat.toFixed(6)),
+    longitude: Number(projLng.toFixed(6)),
+    offsetMeters,
+  };
+}
+
+async function snapCoordinateToRoad(lat, lng, bearingDeg = null, number = 3) {
+  try {
+    const params = { number };
+    if (Number.isFinite(bearingDeg)) {
+      params.bearings = `${Math.round((bearingDeg + 360) % 360)},45`;
+    }
+    const resp = await axios.get(
+      `https://router.project-osrm.org/nearest/v1/driving/${lng},${lat}`,
+      { params, timeout: 7000 }
+    );
+    if (resp.data?.code === 'Ok' && Array.isArray(resp.data.waypoints) && resp.data.waypoints.length > 0) {
+      return resp.data.waypoints.map((wp) => ({
+        latitude: Number(wp.location[1].toFixed(6)),
+        longitude: Number(wp.location[0].toFixed(6)),
+        distanceMeters: Math.round(wp.distance || 0),
+        roadName: wp.name || '',
+        roadSegmentId: Array.isArray(wp.nodes) ? wp.nodes.join('-') : wp.name || '',
+      }));
+    }
+  } catch (err) {
+    // Graceful fallback when OSRM nearest is unavailable
+  }
+  return [];
+}
+
+/**
+ * Dynamic main-road alignment & bidirectional (onward + return) positioning for any stop sequence.
+ * Never invents opposite-side points if OSRM cannot verify a nearby road within safe distance.
+ */
+async function alignStopsToMainRoadAndDirections(waypoints = []) {
+  const valid = waypoints.filter(
+    (p) => p && Number.isFinite(Number(p.latitude)) && Number.isFinite(Number(p.longitude))
+  );
+  if (valid.length === 0) return [];
+
+  const results = [];
+  for (let i = 0; i < valid.length; i += 1) {
+    const wp = valid[i];
+    const origLat = Number(wp.originalCoordinates?.latitude ?? wp.latitude);
+    const origLng = Number(wp.originalCoordinates?.longitude ?? wp.longitude);
+
+    let bearing = Number.isFinite(wp.bearing) ? wp.bearing : null;
+    if (bearing === null && valid.length >= 2) {
+      const prev = valid[Math.max(0, i - 1)];
+      const next = valid[Math.min(valid.length - 1, i + 1)];
+      bearing = Math.round(
+        calculateBearingDeg(
+          Number(prev.latitude),
+          Number(prev.longitude),
+          Number(next.latitude),
+          Number(next.longitude)
+        )
+      );
+    }
+
+    // Detect if intermediate stop lies off the main corridor (e.g., side street)
+    let probeLat = origLat;
+    let probeLng = origLng;
+    let offCorridorMeters = 0;
+    if (i > 0 && i < valid.length - 1) {
+      const prev = valid[i - 1];
+      const next = valid[i + 1];
+      const proj = projectOntoCorridor(
+        origLat,
+        origLng,
+        Number(prev.latitude),
+        Number(prev.longitude),
+        Number(next.latitude),
+        Number(next.longitude)
+      );
+      offCorridorMeters = proj.offsetMeters;
+      // If stop appears >35m and <=100m off the corridor line, test corridor main road point first
+      if (proj.offsetMeters > 35 && proj.offsetMeters <= 100) {
+        probeLat = proj.latitude;
+        probeLng = proj.longitude;
+      }
+    }
+
+    // 1. Snap onward stop location to road along travel bearing
+    const onwardCandidates = await snapCoordinateToRoad(probeLat, probeLng, bearing, 4);
+    const bestOnward =
+      onwardCandidates.find((c) => c.roadName && haversineMeters(origLat, origLng, c.latitude, c.longitude) <= 120) ||
+      onwardCandidates.find((c) => haversineMeters(origLat, origLng, c.latitude, c.longitude) <= 120) ||
+      null;
+
+    const onwardDistFromOrig = bestOnward
+      ? Math.round(haversineMeters(origLat, origLng, bestOnward.latitude, bestOnward.longitude))
+      : 0;
+
+    let onwardCoordinates;
+    let needsManualReview = false;
+    let reviewReason = '';
+
+    if (bestOnward && onwardDistFromOrig <= 120) {
+      onwardCoordinates = {
+        latitude: bestOnward.latitude,
+        longitude: bestOnward.longitude,
+        bearing,
+        snapped: onwardDistFromOrig > 2,
+        roadSegmentId: bestOnward.roadSegmentId,
+        roadName: bestOnward.roadName || wp.area || '',
+        distanceFromOriginalM: onwardDistFromOrig,
+        status: onwardDistFromOrig <= 85 ? 'snapped' : 'needs_review',
+      };
+      if (onwardDistFromOrig > 85 || offCorridorMeters > 100) {
+        needsManualReview = true;
+        reviewReason = `Stop is ${onwardDistFromOrig}m from nearest verified road point; please confirm main-road stop placement.`;
+      }
+    } else {
+      onwardCoordinates = {
+        latitude: origLat,
+        longitude: origLng,
+        bearing,
+        snapped: false,
+        roadSegmentId: '',
+        roadName: '',
+        distanceFromOriginalM: 0,
+        status: onwardCandidates.length > 0 ? 'needs_review' : 'verified',
+      };
+      if (onwardCandidates.length > 0) {
+        needsManualReview = true;
+        reviewReason = 'Nearest drivable road exceeds 120m safe snapping radius.';
+      }
+    }
+
+    // 2. Determine opposite-carriageway return stop position (India LHT: opposite lane is ~15m to the right = bearing + 90)
+    const returnBearing = bearing !== null ? (bearing + 180) % 360 : null;
+    let returnCoordinates;
+    if (bearing !== null) {
+      const oppositeProbe = destinationPoint(
+        onwardCoordinates.latitude,
+        onwardCoordinates.longitude,
+        (bearing + 90) % 360,
+        16
+      );
+      const returnCandidates = await snapCoordinateToRoad(
+        oppositeProbe.latitude,
+        oppositeProbe.longitude,
+        returnBearing,
+        4
+      );
+      const bestReturn =
+        returnCandidates.find(
+          (c) =>
+            haversineMeters(onwardCoordinates.latitude, onwardCoordinates.longitude, c.latitude, c.longitude) <= 85 &&
+            (!onwardCoordinates.roadName || !c.roadName || c.roadName.toLowerCase() === onwardCoordinates.roadName.toLowerCase())
+        ) ||
+        returnCandidates.find(
+          (c) =>
+            haversineMeters(onwardCoordinates.latitude, onwardCoordinates.longitude, c.latitude, c.longitude) <= 85
+        ) ||
+        null;
+
+      if (bestReturn) {
+        const retDist = Math.round(haversineMeters(origLat, origLng, bestReturn.latitude, bestReturn.longitude));
+        returnCoordinates = {
+          latitude: bestReturn.latitude,
+          longitude: bestReturn.longitude,
+          bearing: returnBearing,
+          snapped: true,
+          roadSegmentId: bestReturn.roadSegmentId,
+          roadName: bestReturn.roadName || onwardCoordinates.roadName,
+          distanceFromOriginalM: retDist,
+          status: retDist <= 90 ? 'snapped' : 'needs_review',
+        };
+      } else {
+        returnCoordinates = {
+          latitude: origLat,
+          longitude: origLng,
+          bearing: returnBearing,
+          snapped: false,
+          roadSegmentId: '',
+          roadName: '',
+          distanceFromOriginalM: 0,
+          status: 'needs_review',
+        };
+        if (!needsManualReview) {
+          needsManualReview = true;
+          reviewReason = 'Could not automatically verify opposite-side return carriageway; marked for admin review.';
+        }
+      }
+    } else {
+      returnCoordinates = {
+        latitude: origLat,
+        longitude: origLng,
+        bearing: null,
+        snapped: false,
+        roadSegmentId: '',
+        roadName: '',
+        distanceFromOriginalM: 0,
+        status: 'needs_review',
+      };
+    }
+
+    results.push({
+      stopId: wp._id || wp.id || null,
+      name: wp.name || '',
+      originalCoordinates: { latitude: origLat, longitude: origLng },
+      onwardCoordinates,
+      returnCoordinates,
+      bearing,
+      needsManualReview,
+      reviewReason,
+    });
+  }
+
+  return results;
+}
 
 const isGoogleMapsConfigured = () => {
   const key = process.env.GOOGLE_MAPS_API_KEY;
@@ -48,9 +331,28 @@ function decodeGooglePolyline(encoded) {
 
 /**
  * Calculate realistic driving route through consecutive waypoints.
+ * Dynamically honors onward/return directional coordinates & travel bearings to prevent U-turns.
  */
-async function calculateRoadRoute(waypoints = []) {
-  const validPoints = waypoints.filter(
+async function calculateRoadRoute(waypoints = [], options = {}) {
+  const direction = options.direction === 'return' ? 'return' : 'onward';
+  const resolvedPoints = waypoints.map((p) => {
+    if (!p) return null;
+    const dirCoord =
+      direction === 'return'
+        ? p.returnCoordinates
+        : p.onwardCoordinates;
+    const lat = Number(dirCoord?.latitude ?? p.latitude);
+    const lng = Number(dirCoord?.longitude ?? p.longitude);
+    const brng = Number.isFinite(dirCoord?.bearing) ? dirCoord.bearing : p.bearing;
+    return {
+      ...p,
+      latitude: lat,
+      longitude: lng,
+      bearing: brng,
+    };
+  });
+
+  const validPoints = resolvedPoints.filter(
     (p) =>
       p &&
       Number.isFinite(p.latitude) &&
@@ -60,6 +362,20 @@ async function calculateRoadRoute(waypoints = []) {
       p.longitude >= -180 &&
       p.longitude <= 180
   );
+
+  // Dynamically compute travel bearings along the sequence when absent to prevent opposite-carriageway U-turns
+  const bearingPoints = validPoints.map((p, idx) => {
+    if (Number.isFinite(p.bearing) && p.bearing >= 0 && p.bearing <= 360) {
+      return p;
+    }
+    const prev = validPoints[Math.max(0, idx - 1)];
+    const next = validPoints[Math.min(validPoints.length - 1, idx + 1)];
+    const autoBearing =
+      prev && next && (prev.latitude !== next.latitude || prev.longitude !== next.longitude)
+        ? Math.round(calculateBearingDeg(prev.latitude, prev.longitude, next.latitude, next.longitude))
+        : null;
+    return { ...p, bearing: autoBearing };
+  });
 
   if (validPoints.length < 2) {
     return {
@@ -126,44 +442,62 @@ async function calculateRoadRoute(waypoints = []) {
     }
   }
 
-  // OSRM fallback
+  // OSRM fallback (with directional bearings & U-turn minimization)
   try {
-    const coordinates = validPoints.map((p) => `${p.longitude},${p.latitude}`).join(';');
-    const radiuses = validPoints.map(() => '50').join(';');
-    const bearings = validPoints
-      .map((p) => (Number.isFinite(p.bearing) && p.bearing >= 0 && p.bearing <= 360 ? `${p.bearing},45` : ''))
-      .join(';');
-
-    const params = {
-      overview: 'full',
-      geometries: 'geojson',
-      steps: true,
-      continue_straight: 'true',
-      radiuses,
+    const runOsrmRequest = async (pts, useBearings = true) => {
+      const coordinates = pts.map((p) => `${p.longitude},${p.latitude}`).join(';');
+      const radiuses = pts.map(() => '75').join(';');
+      const params = {
+        overview: 'full',
+        geometries: 'geojson',
+        steps: true,
+        continue_straight: 'true',
+        radiuses,
+      };
+      if (useBearings && pts.some((p) => Number.isFinite(p.bearing))) {
+        params.bearings = pts
+          .map((p) => (Number.isFinite(p.bearing) && p.bearing >= 0 && p.bearing <= 360 ? `${p.bearing},60` : ''))
+          .join(';');
+      }
+      const response = await axios.get(`https://router.project-osrm.org/route/v1/driving/${coordinates}`, {
+        params,
+        timeout: 20000,
+      });
+      return response.data;
     };
 
-    if (validPoints.some((p) => Number.isFinite(p.bearing))) {
-      params.bearings = bearings;
+    let osrmData = await runOsrmRequest(bearingPoints, true);
+    if (osrmData.code !== 'Ok' || !osrmData.routes?.length) {
+      // Retry without strict bearing filters in case a terminal loop or turnaround needs unconstrained heading
+      osrmData = await runOsrmRequest(validPoints, false);
     }
 
-    const response = await axios.get(`https://router.project-osrm.org/route/v1/driving/${coordinates}`, {
-      params,
-      timeout: 20000,
-    });
-
-    if (response.data.code !== 'Ok' || !response.data.routes?.length) {
+    if (osrmData.code !== 'Ok' || !osrmData.routes?.length) {
       return {
         success: false,
-        error: response.data.message || 'No suitable road route found.',
+        error: osrmData.message || 'No suitable road route found.',
         roadGeometry: [],
       };
     }
 
-    const route = response.data.routes[0];
+    const route = osrmData.routes[0];
     const roadGeometry = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
     const legs = route.legs || [];
     const legDistances = legs.map((l) => Math.round(l.distance || 0));
     const legDurations = legs.map((l) => Math.max(1, Math.round((l.duration || 60) / 60)));
+
+    let uturnCount = 0;
+    const routingWarnings = [];
+    for (let li = 0; li < legs.length; li += 1) {
+      for (const step of legs[li].steps || []) {
+        const mod = step.maneuver?.modifier || '';
+        const typ = step.maneuver?.type || '';
+        if (mod === 'uturn' || typ === 'uturn') {
+          uturnCount += 1;
+          routingWarnings.push(`Possible U-turn near segment ${li + 1}${step.name ? ` (${step.name})` : ''}`);
+        }
+      }
+    }
 
     if (roadGeometry.length < 2) {
       return {
@@ -176,11 +510,14 @@ async function calculateRoadRoute(waypoints = []) {
     return {
       success: true,
       provider: 'osrm',
+      direction,
       roadGeometry,
       distanceKm: Math.round(route.distance / 100) / 10,
       estimatedDurationMinutes: Math.max(1, Math.round(route.duration / 60)),
       legDistances,
       legDurations,
+      uturnCount,
+      routingWarnings,
     };
   } catch (error) {
     console.error('[RoutingService] OSRM error:', error.message);
@@ -342,6 +679,9 @@ async function reverseGeocodeCoordinates(lat, lng) {
 
 module.exports = {
   calculateRoadRoute,
+  alignStopsToMainRoadAndDirections,
+  snapCoordinateToRoad,
+  calculateBearingDeg,
   geocodeHyderabadPlace,
   reverseGeocodeCoordinates,
   isGoogleMapsConfigured,

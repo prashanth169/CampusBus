@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { notificationAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { Bell, AlertTriangle, CheckCircle2, Clock, Check } from 'lucide-react';
 
 export default function StudentNotifications() {
@@ -55,7 +56,7 @@ export default function StudentNotifications() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
+        <LoadingSpinner size="lg" text="Loading notifications..." />
       </div>
     );
   }

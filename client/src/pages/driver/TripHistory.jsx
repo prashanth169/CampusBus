@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { tripAPI } from '../../services/api';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { History, CheckCircle2, Clock, AlertTriangle, Calendar } from 'lucide-react';
 
 export default function TripHistory() {
@@ -26,7 +27,7 @@ export default function TripHistory() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
+        <LoadingSpinner size="lg" text="Loading trip logs..." />
       </div>
     );
   }

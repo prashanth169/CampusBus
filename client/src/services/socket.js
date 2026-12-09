@@ -1,5 +1,9 @@
 import { io } from 'socket.io-client';
 
+const SOCKET_URL =
+  import.meta.env.VITE_SOCKET_URL ||
+  (import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL.replace(/\/api\/?$/, '') : undefined);
+
 let socket = null;
 
 export const initSocket = (token) => {
@@ -7,7 +11,7 @@ export const initSocket = (token) => {
     socket.disconnect();
   }
 
-  socket = io('https://campusbus-ov81.onrender.com', {
+  socket = io(SOCKET_URL, {
     auth: { token },
     reconnection: true,
     reconnectionAttempts: 10,
@@ -20,7 +24,7 @@ export const initSocket = (token) => {
 export const getSocket = () => {
   if (!socket) {
     const token = localStorage.getItem('campusbus_token');
-    socket = io('https://campusbus-ov81.onrender.com', {
+    socket = io(SOCKET_URL, {
       auth: { token },
       reconnection: true,
       reconnectionAttempts: 10,

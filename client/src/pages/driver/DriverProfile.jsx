@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { driverAPI, authAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { User, Bus, ShieldCheck, Lock, Phone, CheckCircle2, AlertCircle, Star } from 'lucide-react';
 
 export default function DriverProfile() {
@@ -58,7 +59,7 @@ export default function DriverProfile() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
+        <LoadingSpinner size="lg" text="Loading driver profile..." />
       </div>
     );
   }

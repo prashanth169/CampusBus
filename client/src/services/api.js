@@ -1,7 +1,7 @@
 import axios from 'axios';
 
 const api = axios.create({
-   baseURL: 'https://campusbus-ov81.onrender.com/api',
+  baseURL: import.meta.env.VITE_API_URL || '/api',
   headers: {
     'Content-Type': 'application/json',
   },
@@ -58,6 +58,7 @@ export const authAPI = {
   googleAuth: (data) => api.post('/auth/google', data),
   logout: () => api.post('/auth/logout'),
   getMe: () => api.get('/auth/me'),
+  updateProfile: (data) => api.put('/auth/profile', data),
   changePassword: (data) => api.post('/auth/change-password', data),
   forgotPassword: (data) => api.post('/auth/forgot-password', data),
   verifyResetOtp: (data) => api.post('/auth/verify-reset-otp', data),
@@ -101,6 +102,7 @@ export const stopAPI = {
 
 export const studentAPI = {
   getMyDashboard: () => api.get('/students/me/dashboard'),
+  updateMyProfile: (data) => api.put('/students/me/profile', data),
   getAll: (params) => api.get('/students', { params }),
   getById: (id) => api.get(`/students/${id}`),
   create: (data) => api.post('/students', data),

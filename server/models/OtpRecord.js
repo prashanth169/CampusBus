@@ -27,7 +27,6 @@ const otpRecordSchema = new mongoose.Schema(
     expiresAt: {
       type: Date,
       required: true,
-      index: true,
     },
     verifiedAt: {
       type: Date,
@@ -60,5 +59,6 @@ const otpRecordSchema = new mongoose.Schema(
 );
 
 otpRecordSchema.index({ email: 1, purpose: 1, createdAt: -1 });
+otpRecordSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 3600 });
 
 module.exports = mongoose.model('OtpRecord', otpRecordSchema);

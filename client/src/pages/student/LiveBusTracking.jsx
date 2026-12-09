@@ -2,8 +2,10 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { busAPI, studentAPI, collegeAPI, routeAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
+import { useAuth } from '../../context/AuthContext';
 import UniversalMap from '../../components/UniversalMap';
 import SearchableSelect from '../../components/SearchableSelect';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import {
   Navigation,
   Clock,
@@ -27,8 +29,10 @@ function formatDistance(meters) {
 }
 
 export default function LiveBusTracking() {
+  const { user } = useAuth();
+  const isStudentRole = user?.role === 'student';
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialCollegeParam = searchParams.get('collegeId') || '';
+  const initialCollegeParam = isStudentRole ? '' : searchParams.get('collegeId') || '';
   const initialBusParam = searchParams.get('busId') || '';
 
   const [colleges, setColleges] = useState([]);
@@ -271,24 +275,25 @@ export default function LiveBusTracking() {
   }, [buses, selectedRouteFilter, stopFilter, busSearch]);
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center py-24">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
-      </div>
-    );
+    return <LoadingSpinner fullScreen size="lg" label="Loading live bus telemetry..." />;
   }
 
   const route = liveData?.route;
   const trip = liveData?.trip;
-  const loc = liveData?.location;
-  const hasRealGps = typeof loc?.latitude === 'number' && typeof loc?.longitude === 'number';
-  const isLiveTrip = !!trip && ['in_progress', 'delayed'].includes(trip.status);
+  const isLiveTrip = Boolean(liveData?.tripStarted || (trip && ['in_progress', 'delayed'].includes(trip.status)));
+  const loc = isLiveTrip ? liveData?.location : null;
+  const hasRealGps = isLiveTrip && typeof loc?.latitude === 'number' && typeof loc?.longitude === 'number';
   const stops = route?.stops || [];
-  const upcomingStops = liveData?.upcomingStops || [];
-  const currentStopOrder = trip?.currentStopIndex || 0;
+  const upcomingStops = isLiveTrip ? liveData?.upcomingStops || [] : [];
+  const currentStopOrder = isLiveTrip ? trip?.currentStopIndex || 0 : 0;
 
   const selectedStopEntry = upcomingStops.find((u) => String(u.stopId) === String(selectedStopId));
   const selectedStopObj = stops.find((s) => String(s.stop?._id) === String(selectedStopId))?.stop;
+  const studentCollegeName =
+    colleges.find((c) => String(c._id) === String(selectedCollegeId))?.collegeName ||
+    user?.collegeName ||
+    liveData?.college?.collegeName ||
+    'Your College';
 
   return (
     <div className="space-y-4">
@@ -297,10 +302,12 @@ export default function LiveBusTracking() {
         <div>
           <h1 className="text-lg sm:text-xl font-bold text-campus-navy flex items-center gap-2">
             <Navigation className="w-5 h-5 text-campus-royal" />
-            Multi-College Bus Search & Live Tracking
+            {isStudentRole ? `${studentCollegeName} Live Bus Tracking` : 'College Bus Search & Live Tracking'}
           </h1>
           <p className="text-xs text-campus-muted mt-0.5">
-            Search and filter buses across colleges by college, route, bus number, or bus stop.
+            {isStudentRole
+              ? 'Search and track authorized buses and routes for your college in real time.'
+              : 'Search and filter buses by college, route, bus number, or bus stop.'}
           </p>
         </div>
 
@@ -333,18 +340,24 @@ export default function LiveBusTracking() {
             <Building2 className="w-3 h-3 text-campus-royal" />
             College
           </label>
-          <SearchableSelect
-            options={colleges}
-            value={selectedCollegeId}
-            onChange={(val) => {
-              setSelectedCollegeId(val);
-              setSearchParams(val ? { collegeId: val } : {});
-            }}
-            allowClear
-            clearLabel="All Colleges"
-            placeholder="All Colleges"
-            searchPlaceholder="Search college..."
-          />
+          {isStudentRole ? (
+            <div className="px-3 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 font-semibold text-campus-navy truncate">
+              {studentCollegeName}
+            </div>
+          ) : (
+            <SearchableSelect
+              options={colleges}
+              value={selectedCollegeId}
+              onChange={(val) => {
+                setSelectedCollegeId(val);
+                setSearchParams(val ? { collegeId: val } : {});
+              }}
+              allowClear
+              clearLabel="All Colleges"
+              placeholder="All Colleges"
+              searchPlaceholder="Search college..."
+            />
+          )}
         </div>
 
         <div>
@@ -551,6 +564,12 @@ export default function LiveBusTracking() {
 
           <UniversalMap
             busLocation={isLiveTrip && hasRealGps ? loc : null}
+            busMeta={{
+              registrationNumber: liveData?.registrationNumber,
+              routeName: route?.name,
+              driverName: liveData?.driver?.user?.fullName,
+              direction: liveData?.direction || (hasRealGps ? formatHeading(loc.heading) : ''),
+            }}
             stops={stops}
             roadGeometry={route?.roadGeometry || []}
             routeColor={route?.color || '#2563EB'}

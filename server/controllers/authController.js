@@ -11,9 +11,98 @@ const { validateEmail, validateMobile, validatePasswordStrength } = require('../
 
 const getGoogleClient = () => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
   if (!clientId) return null;
-  return new OAuth2Client(clientId);
+  return new OAuth2Client(clientId, clientSecret || undefined);
 };
+
+async function verifyGoogleTokenPayload({ credential, accessToken, code, redirectUri }) {
+  const googleClient = getGoogleClient();
+  if (!googleClient) {
+    throw new Error('Google authentication is not configured on the server.');
+  }
+
+  let effectiveIdToken = credential || null;
+
+  // Support authorization code exchange if frontend uses OAuth code flow
+  if (!effectiveIdToken && code) {
+    if (!process.env.GOOGLE_CLIENT_SECRET) {
+      throw new Error('Google client secret is not configured for authorization code exchange.');
+    }
+    const { tokens } = await googleClient.getToken({
+      code,
+      redirect_uri: redirectUri || 'postmessage',
+    });
+    effectiveIdToken = tokens.id_token || null;
+    if (!effectiveIdToken && tokens.access_token) {
+      accessToken = tokens.access_token;
+    }
+  }
+
+  if (effectiveIdToken) {
+    const ticket = await googleClient.verifyIdToken({
+      idToken: effectiveIdToken,
+      audience: process.env.GOOGLE_CLIENT_ID,
+    });
+    return ticket.getPayload();
+  }
+
+  if (accessToken) {
+    const tokenInfoRes = await fetch(
+      `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
+    );
+    if (!tokenInfoRes.ok) {
+      throw new Error('Invalid or expired Google access token.');
+    }
+    const tokenInfo = await tokenInfoRes.json();
+    if (tokenInfo.aud && tokenInfo.aud !== process.env.GOOGLE_CLIENT_ID) {
+      throw new Error('Google access token was not issued for this application.');
+    }
+
+    const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!userInfoRes.ok) {
+      throw new Error('Failed to retrieve Google user profile.');
+    }
+    return await userInfoRes.json();
+  }
+
+  return null;
+}
+
+async function inferCollegeFromEmail(email) {
+  const domain = (email.split('@')[1] || '').toLowerCase().trim();
+  const genericDomains = new Set([
+    'gmail.com',
+    'googlemail.com',
+    'yahoo.com',
+    'outlook.com',
+    'hotmail.com',
+    'live.com',
+    'icloud.com',
+    'proton.me',
+    'protonmail.com',
+  ]);
+  if (!domain || genericDomains.has(domain)) return null;
+
+  const activeColleges = await College.find({ status: 'approved', isActive: { $ne: false } }).lean();
+  const domainPrefix = domain.split('.')[0];
+
+  for (const col of activeColleges) {
+    const contactDomain = (col.contactEmail || '').split('@')[1]?.toLowerCase().trim();
+    const code = (col.code || '').toLowerCase().trim();
+    const nameLower = (col.collegeName || '').toLowerCase();
+    if (
+      (contactDomain && contactDomain === domain) ||
+      (code && (domainPrefix === code || domain.includes(`${code}.`))) ||
+      (domainPrefix.length >= 3 && nameLower.includes(domainPrefix))
+    ) {
+      return col;
+    }
+  }
+  return null;
+}
 
 const generateToken = (user) => {
   return jwt.sign(
@@ -48,6 +137,7 @@ const formatUserResponse = (user) => ({
 async function fetchUserProfile(user) {
   if (user.role === 'student') {
     return Student.findOne({ user: user._id })
+      .populate('user', 'fullName email mobileNumber avatar collegeName collegeId')
       .populate('collegeId', 'collegeName code location')
       .populate({
         path: 'assignedBus',
@@ -61,6 +151,7 @@ async function fetchUserProfile(user) {
   }
   if (user.role === 'driver') {
     return Driver.findOne({ user: user._id })
+      .populate('user', 'fullName email mobileNumber avatar collegeName collegeId')
       .populate('collegeId', 'collegeName code location')
       .populate({
         path: 'assignedBus',
@@ -467,7 +558,7 @@ exports.login = async (req, res) => {
  */
 exports.googleAuth = async (req, res) => {
   try {
-    const { credential, collegeId, role } = req.body;
+    const { credential, accessToken, code, redirectUri, collegeId, role } = req.body;
     const googleClient = getGoogleClient();
 
     if (!googleClient) {
@@ -477,28 +568,24 @@ exports.googleAuth = async (req, res) => {
       });
     }
 
-    if (!credential) {
+    if (!credential && !accessToken && !code) {
       return res.status(400).json({
         success: false,
-        message: 'Google identity token is required.',
+        message: 'Google authentication credential is required.',
       });
     }
 
     let payload;
     try {
-      const ticket = await googleClient.verifyIdToken({
-        idToken: credential,
-        audience: process.env.GOOGLE_CLIENT_ID,
-      });
-      payload = ticket.getPayload();
+      payload = await verifyGoogleTokenPayload({ credential, accessToken, code, redirectUri });
     } catch (verifyErr) {
       return res.status(401).json({
         success: false,
-        message: 'Google authentication could not be verified. Please try again.',
+        message: verifyErr.message || 'Google authentication could not be verified. Please try again.',
       });
     }
 
-    if (!payload || !payload.email || !payload.email_verified) {
+    if (!payload || !payload.email || payload.email_verified === false) {
       return res.status(400).json({
         success: false,
         message: 'A verified Google email address is required.',
@@ -574,7 +661,15 @@ exports.googleAuth = async (req, res) => {
       });
     }
 
-    if (!collegeId) {
+    let targetCollegeId = collegeId || null;
+    if (!targetCollegeId) {
+      const inferredCollege = await inferCollegeFromEmail(normalizedEmail);
+      if (inferredCollege) {
+        targetCollegeId = inferredCollege._id;
+      }
+    }
+
+    if (!targetCollegeId) {
       return res.status(200).json({
         success: true,
         needsCollegeSelection: true,
@@ -587,7 +682,7 @@ exports.googleAuth = async (req, res) => {
       });
     }
 
-    const college = await College.findOne({ _id: collegeId, status: 'approved', isActive: { $ne: false } });
+    const college = await College.findOne({ _id: targetCollegeId, status: 'approved', isActive: { $ne: false } });
     if (!college) {
       return res.status(400).json({
         success: false,
@@ -654,6 +749,48 @@ exports.getMe = async (req, res) => {
       success: false,
       message: error.message,
     });
+  }
+};
+
+/**
+ * Update authenticated user's profile (name, mobile number, etc.)
+ * PUT /api/auth/profile
+ */
+exports.updateProfile = async (req, res) => {
+  try {
+    const { fullName, mobileNumber } = req.body;
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (fullName !== undefined) {
+      const cleanedName = String(fullName).trim();
+      if (cleanedName.length < 2) {
+        return res.status(400).json({ success: false, message: 'Full name must be at least 2 characters.' });
+      }
+      user.fullName = cleanedName;
+    }
+
+    if (mobileNumber !== undefined) {
+      const cleanedMobile = String(mobileNumber).trim();
+      if (cleanedMobile && !validateMobile(cleanedMobile)) {
+        return res.status(400).json({ success: false, message: 'Please enter a valid mobile number.' });
+      }
+      user.mobileNumber = cleanedMobile || undefined;
+    }
+
+    await user.save();
+    const profile = await fetchUserProfile(user);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Profile updated successfully.',
+      user: formatUserResponse(user),
+      profile,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 

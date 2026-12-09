@@ -654,6 +654,7 @@ exports.deleteDriver = async (req, res) => {
 exports.getMyDriverDashboard = async (req, res) => {
   try {
     const driver = await Driver.findOne({ user: req.user._id })
+      .populate('user', 'fullName email mobileNumber avatar')
       .populate('collegeId', 'collegeName code location')
       .populate({
         path: 'assignedBus',

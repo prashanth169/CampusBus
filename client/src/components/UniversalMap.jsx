@@ -59,6 +59,8 @@ const createStopIcon = (order = 1, state = 'upcoming', label = null) => {
 
 export default function UniversalMap({
   busLocation = null,
+  busMeta = null,
+  studentLocation = null,
   buses = [],
   routes = [],
   stops = [],
@@ -235,6 +237,25 @@ export default function UniversalMap({
       });
     }
 
+    // 4.5 Student Current Location Pin (when user granted GPS permission)
+    if (
+      studentLocation &&
+      typeof studentLocation.latitude === 'number' &&
+      typeof studentLocation.longitude === 'number'
+    ) {
+      boundsPoints.push([studentLocation.latitude, studentLocation.longitude]);
+      const studentPin = L.circleMarker([studentLocation.latitude, studentLocation.longitude], {
+        radius: 8,
+        color: '#FFFFFF',
+        weight: 2.5,
+        fillColor: '#0D9488',
+        fillOpacity: 1,
+      })
+        .addTo(map)
+        .bindPopup('<div style="font-family: Inter, sans-serif; font-size: 12px; font-weight: 700; color: #0F766E;">Your Current Location</div>');
+      layersRef.current.push(studentPin);
+    }
+
     // 5. Single Live Tracked Bus Marker
     if (
       busLocation &&
@@ -250,9 +271,12 @@ export default function UniversalMap({
       })
         .addTo(map)
         .bindPopup(`
-          <div style="font-family: Inter, sans-serif; padding: 6px;">
-            <div style="font-weight: 700; color: #142D4E; font-size: 14px; margin-bottom: 4px;">${busNumber}</div>
-            <div style="font-size: 12px; color: #1E293B;">Speed: <strong>${Math.round(speed || 0)} km/h</strong></div>
+          <div style="font-family: Inter, sans-serif; padding: 6px; min-width: 185px;">
+            <div style="font-weight: 700; color: #142D4E; font-size: 14px; margin-bottom: 2px;">${busNumber}</div>
+            ${busMeta?.registrationNumber ? `<div style="font-size: 11px; color: #64748B;">Reg: ${busMeta.registrationNumber}</div>` : ''}
+            ${busMeta?.routeName ? `<div style="font-size: 11px; color: #1E293B; margin-top: 2px;">Route: ${busMeta.routeName}</div>` : ''}
+            ${busMeta?.driverName ? `<div style="font-size: 11px; color: #1E293B;">Driver: ${busMeta.driverName}</div>` : ''}
+            <div style="font-size: 12px; color: #1E293B; margin-top: 4px;">Speed: <strong>${Math.round(speed || 0)} km/h</strong>${busMeta?.direction ? ` • ${busMeta.direction}` : ''}</div>
             ${nextStopName ? `<div style="font-size: 12px; color: #0D9488; margin-top: 3px; font-weight:600;">Next: ${nextStopName}</div>` : ''}
             <div style="font-size: 10px; color: #64748B; margin-top: 4px;">Last GPS: ${updatedAt ? new Date(updatedAt).toLocaleTimeString() : 'Live'}</div>
           </div>
@@ -273,6 +297,12 @@ export default function UniversalMap({
     busLocation?.latitude,
     busLocation?.longitude,
     busLocation?.heading,
+    busMeta?.registrationNumber,
+    busMeta?.routeName,
+    busMeta?.driverName,
+    busMeta?.direction,
+    studentLocation?.latitude,
+    studentLocation?.longitude,
     buses,
     routes,
     stops,

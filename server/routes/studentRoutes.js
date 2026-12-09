@@ -4,6 +4,7 @@ const studentController = require('../controllers/studentController');
 const { authenticate, authorize } = require('../middleware/auth');
 
 router.get('/me/dashboard', authenticate, studentController.getMyStudentDashboard);
+router.put('/me/profile', authenticate, authorize('student'), studentController.updateMyProfile);
 router.get('/', authenticate, authorize('admin', 'superadmin'), studentController.getAllStudents);
 router.get('/:id', authenticate, studentController.getStudentById);
 router.post('/', authenticate, authorize('admin', 'superadmin'), studentController.createStudent);

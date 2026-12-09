@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { driverAPI } from '../../services/api';
 import UniversalMap from '../../components/UniversalMap';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { Compass, MapPin, Users, Bus } from 'lucide-react';
 
 export default function AssignedRoute() {
@@ -26,7 +27,7 @@ export default function AssignedRoute() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
+        <LoadingSpinner size="lg" text="Loading assigned route..." />
       </div>
     );
   }

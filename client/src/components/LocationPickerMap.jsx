@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { stopAPI, authAPI } from '../services/api';
 import useClickOutside from '../hooks/useClickOutside';
-import { Search, MapPin, Check, Loader2, Navigation } from 'lucide-react';
+import LoadingSpinner from './LoadingSpinner';
+import { Search, MapPin, Check, Navigation } from 'lucide-react';
 
 const HYDERABAD_CENTER = [17.385, 78.44];
 
@@ -43,11 +44,13 @@ export default function LocationPickerMap({
   initialAddress = '',
   initialLat = null,
   initialLng = null,
+  existingStops = [],
   onSave,
   onCancel,
   saving = false,
 }) {
   const mapRef = useRef(null);
+  const searchInputRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const markerRef = useRef(null);
   const googleGeocoderRef = useRef(null);
@@ -144,6 +147,54 @@ export default function LocationPickerMap({
 
           googleGeocoderRef.current = new window.google.maps.Geocoder();
 
+          // Plot nearby existing stops for context without crowding UI
+          existingStops.slice(0, 120).forEach((st) => {
+            if (typeof st.latitude === 'number' && typeof st.longitude === 'number') {
+              new window.google.maps.Marker({
+                position: { lat: st.latitude, lng: st.longitude },
+                map: gMap,
+                title: st.name,
+                icon: {
+                  path: window.google.maps.SymbolPath.CIRCLE,
+                  scale: 5,
+                  fillColor: '#142D4E',
+                  fillOpacity: 0.65,
+                  strokeColor: '#FFFFFF',
+                  strokeWeight: 1.5,
+                },
+              });
+            }
+          });
+
+          // Wire native Google Places Autocomplete on search box when Places library loaded
+          if (searchInputRef.current && window.google.maps.places?.Autocomplete) {
+            const ac = new window.google.maps.places.Autocomplete(searchInputRef.current, {
+              componentRestrictions: { country: 'in' },
+              fields: ['name', 'formatted_address', 'geometry', 'address_components'],
+            });
+            ac.addListener('place_changed', () => {
+              const place = ac.getPlace();
+              if (!place?.geometry?.location) return;
+              const lat = Number(place.geometry.location.lat().toFixed(6));
+              const lng = Number(place.geometry.location.lng().toFixed(6));
+              skipNextGeocodeRef.current = true;
+              setShowDropdown(false);
+              setSearchQuery(place.name || place.formatted_address || '');
+              setStopName(place.name || stopName);
+              setAddress(place.formatted_address || '');
+              const comps = place.address_components || [];
+              const loc =
+                comps.find((c) => c.types.includes('sublocality_level_1') || c.types.includes('neighborhood'))
+                  ?.long_name || 'Hyderabad';
+              setAreaName(loc);
+              setCoords({ lat, lng });
+              setHasPicked(true);
+              gMarker.setPosition({ lat, lng });
+              gMap.panTo({ lat, lng });
+              gMap.setZoom(17);
+            });
+          }
+
           gMarker.addListener('dragend', () => {
             const pos = gMarker.getPosition();
             const lat = Number(pos.lat().toFixed(6));
@@ -184,6 +235,20 @@ export default function LocationPickerMap({
         attribution: '&copy; OpenStreetMap | Hyderabad',
         maxZoom: 19,
       }).addTo(map);
+
+      existingStops.slice(0, 120).forEach((st) => {
+        if (typeof st.latitude === 'number' && typeof st.longitude === 'number') {
+          L.circleMarker([st.latitude, st.longitude], {
+            radius: 5,
+            color: '#FFFFFF',
+            weight: 1.5,
+            fillColor: '#142D4E',
+            fillOpacity: 0.65,
+          })
+            .addTo(map)
+            .bindTooltip(st.name, { direction: 'top' });
+        }
+      });
 
       const marker = L.marker([startLat, startLng], {
         draggable: true,
@@ -282,6 +347,30 @@ export default function LocationPickerMap({
     moveMarkerAndMap(lat, lng, 17);
   };
 
+  const handleManualCoordinateChange = (field, rawVal) => {
+    const num = Number(rawVal);
+    if (!Number.isFinite(num)) {
+      setCoords((prev) => ({ ...prev, [field]: rawVal }));
+      return;
+    }
+    const next = {
+      lat: field === 'lat' ? num : Number(coords.lat),
+      lng: field === 'lng' ? num : Number(coords.lng),
+    };
+    setCoords(next);
+    if (
+      Number.isFinite(next.lat) &&
+      Number.isFinite(next.lng) &&
+      next.lat >= -90 &&
+      next.lat <= 90 &&
+      next.lng >= -180 &&
+      next.lng <= 180
+    ) {
+      setHasPicked(true);
+      moveMarkerAndMap(next.lat, next.lng, 16);
+    }
+  };
+
   const handleSave = (e) => {
     e.preventDefault();
     if (!stopName.trim()) {
@@ -307,6 +396,7 @@ export default function LocationPickerMap({
         <div className="relative">
           <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
+            ref={searchInputRef}
             type="text"
             value={searchQuery}
             onChange={(e) => {
@@ -318,7 +408,9 @@ export default function LocationPickerMap({
             className="w-full pl-10 pr-10 py-2.5 text-sm sm:text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
           />
           {searching && (
-            <Loader2 className="w-4 h-4 absolute right-3.5 top-1/2 -translate-y-1/2 text-campus-royal animate-spin" />
+            <div className="absolute right-3.5 top-1/2 -translate-y-1/2">
+              <LoadingSpinner size="xs" color="primary" inline />
+            </div>
           )}
         </div>
 
@@ -389,15 +481,43 @@ export default function LocationPickerMap({
         />
       </div>
 
+      {/* 3.5 Manual Latitude & Longitude Adjustment */}
+      <div className="grid grid-cols-2 gap-3">
+        <div>
+          <label className="block text-[11px] font-semibold text-campus-dark mb-1">Latitude</label>
+          <input
+            type="number"
+            step="0.000001"
+            min="-90"
+            max="90"
+            value={coords.lat}
+            onChange={(e) => handleManualCoordinateChange('lat', e.target.value)}
+            className="w-full px-3 py-2 text-xs font-mono rounded-xl border border-campus-border bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
+          />
+        </div>
+        <div>
+          <label className="block text-[11px] font-semibold text-campus-dark mb-1">Longitude</label>
+          <input
+            type="number"
+            step="0.000001"
+            min="-180"
+            max="180"
+            value={coords.lng}
+            onChange={(e) => handleManualCoordinateChange('lng', e.target.value)}
+            className="w-full px-3 py-2 text-xs font-mono rounded-xl border border-campus-border bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
+          />
+        </div>
+      </div>
+
       {/* 4. Interactive Map to Drag Marker or Click */}
       <div>
         <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
           <span className="text-xs font-semibold text-campus-dark flex items-center gap-1.5">
             <Navigation className="w-3.5 h-3.5 text-campus-royal" />
-            Drag marker or tap anywhere on the map to adjust exact stop position
+            Drag marker, tap map, or adjust coordinates manually
           </span>
           <span className="text-[11px] font-mono font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
-            {coords.lat.toFixed(6)}, {coords.lng.toFixed(6)} {hasPicked ? '• Ready' : ''}
+            {Number(coords.lat || 0).toFixed(6)}, {Number(coords.lng || 0).toFixed(6)} {hasPicked ? '• Ready' : ''}
           </span>
         </div>
 
@@ -420,8 +540,7 @@ export default function LocationPickerMap({
           disabled={saving}
           className="px-5 py-2.5 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white text-xs font-bold shadow-sm transition flex items-center justify-center gap-1.5 disabled:opacity-60"
         >
-          {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-          Save Stop Location
+          {saving ? <LoadingSpinner size="xs" color="white" inline label="Saving Stop..." /> : <><Check className="w-4 h-4" />Save Stop Location</>}
         </button>
       </div>
     </form>

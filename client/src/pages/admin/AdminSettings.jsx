@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { analyticsAPI, authAPI } from '../../services/api';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { Settings, Database, Mail, MessageSquare, Map, CheckCircle2, AlertCircle, Lock, ShieldCheck } from 'lucide-react';
 
 export default function AdminSettings() {
@@ -58,7 +59,7 @@ export default function AdminSettings() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
+        <LoadingSpinner size="lg" text="Loading system health..." />
       </div>
     );
   }

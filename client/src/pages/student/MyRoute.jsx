@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { studentAPI, routeAPI, collegeAPI } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import UniversalMap from '../../components/UniversalMap';
 import SearchableSelect from '../../components/SearchableSelect';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { Clock, Search, Calendar, Navigation } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
@@ -19,6 +21,8 @@ const QUICK_SEARCH_LOCALITIES = [
 ];
 
 export default function MyRoute() {
+  const { user } = useAuth();
+  const isStudentRole = user?.role === 'student';
   const [myData, setMyData] = useState(null);
   const [colleges, setColleges] = useState([]);
   const [selectedCollegeId, setSelectedCollegeId] = useState('');
@@ -106,11 +110,7 @@ export default function MyRoute() {
   });
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
-      </div>
-    );
+    return <LoadingSpinner fullScreen size="lg" label="Loading route details..." />;
   }
 
   const assignedStop = myData?.assignedStop;
@@ -154,15 +154,21 @@ export default function MyRoute() {
       <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft space-y-3">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
-            <SearchableSelect
-              options={colleges}
-              value={selectedCollegeId}
-              onChange={setSelectedCollegeId}
-              allowClear
-              clearLabel="All Colleges"
-              placeholder="All Colleges"
-              searchPlaceholder="Search college..."
-            />
+            {isStudentRole ? (
+              <div className="px-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 font-semibold text-campus-navy truncate">
+                {user?.collegeName || myData?.college?.collegeName || 'Your College'}
+              </div>
+            ) : (
+              <SearchableSelect
+                options={colleges}
+                value={selectedCollegeId}
+                onChange={setSelectedCollegeId}
+                allowClear
+                clearLabel="All Colleges"
+                placeholder="All Colleges"
+                searchPlaceholder="Search college..."
+              />
+            )}
           </div>
           <div className="md:col-span-2 relative">
             <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />

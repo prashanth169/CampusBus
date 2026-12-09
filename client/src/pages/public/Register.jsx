@@ -4,6 +4,7 @@ import { authAPI, collegeAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import SearchableSelect from '../../components/SearchableSelect';
 import GoogleSignInButton from '../../components/GoogleSignInButton';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import {
   Bus,
   User,
@@ -137,17 +138,19 @@ export default function Register() {
     }
   };
 
-  const handleGoogleCredential = async (credential) => {
+  const handleGoogleCredential = async (tokenPayload) => {
+    const authPayload =
+      typeof tokenPayload === 'string' ? { credential: tokenPayload } : tokenPayload || {};
     setError('');
     setLoading(true);
     try {
       const res = await googleLogin({
-        credential,
+        ...authPayload,
         collegeId: formData.collegeId || undefined,
         role: 'student',
       });
       if (res.needsCollegeSelection) {
-        setPendingGoogleCredential(credential);
+        setPendingGoogleCredential(authPayload);
         setGoogleProfile(res.googleProfile);
         setStep('google_college');
       } else if (res.success && res.user) {
@@ -171,8 +174,12 @@ export default function Register() {
     setError('');
     setLoading(true);
     try {
+      const authPayload =
+        typeof pendingGoogleCredential === 'string'
+          ? { credential: pendingGoogleCredential }
+          : pendingGoogleCredential || {};
       const res = await googleLogin({
-        credential: pendingGoogleCredential,
+        ...authPayload,
         collegeId: formData.collegeId,
         role: 'student',
       });
@@ -329,9 +336,13 @@ export default function Register() {
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full py-2.5 px-4 rounded-xl bg-campus-navy hover:bg-campus-royal text-white font-semibold text-xs shadow-sm transition disabled:opacity-70"
+                  className="w-full py-2.5 px-4 rounded-xl bg-campus-navy hover:bg-campus-royal text-white font-semibold text-xs shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-70"
                 >
-                  {loading ? 'Sending Verification OTP...' : 'Register & Send Email OTP'}
+                  {loading ? (
+                    <LoadingSpinner size="sm" color="white" inline label="Sending Verification OTP..." />
+                  ) : (
+                    'Register & Send Email OTP'
+                  )}
                 </button>
               </form>
 
@@ -349,6 +360,7 @@ export default function Register() {
                     onCredential={handleGoogleCredential}
                     onError={(msg) => setError(msg)}
                     disabled={loading}
+                    authenticating={loading}
                   />
                 </div>
               </div>
@@ -383,9 +395,13 @@ export default function Register() {
               <button
                 type="submit"
                 disabled={loading || otp.length < 6}
-                className="w-full py-2.5 px-4 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white font-bold text-xs shadow-sm transition disabled:opacity-60"
+                className="w-full py-2.5 px-4 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white font-bold text-xs shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-60"
               >
-                {loading ? 'Verifying...' : 'Verify OTP & Activate Account'}
+                {loading ? (
+                  <LoadingSpinner size="sm" color="white" inline label="Verifying OTP..." />
+                ) : (
+                  'Verify OTP & Activate Account'
+                )}
               </button>
 
               <div className="flex items-center justify-between text-xs pt-2">

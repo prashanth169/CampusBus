@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { attendanceAPI } from '../../services/api';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { CalendarCheck, CheckCircle2, XCircle, Clock, AlertCircle } from 'lucide-react';
 
 export default function MyAttendance() {
@@ -28,7 +29,7 @@ export default function MyAttendance() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-4 border-campus-royal border-t-transparent rounded-full animate-spin"></div>
+        <LoadingSpinner size="lg" text="Loading attendance records..." />
       </div>
     );
   }

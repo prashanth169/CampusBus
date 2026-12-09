@@ -23,6 +23,22 @@ exports.getAllBuses = async (req, res) => {
         return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
       }
       query.collegeId = scopeCollegeId;
+    } else if (req.user?.role === 'student' || req.user?.role === 'driver') {
+      let userCollegeId = req.user.collegeId;
+      if (!userCollegeId && req.user.role === 'student') {
+        const stu = await Student.findOne({ user: req.user._id }).select('collegeId').lean();
+        userCollegeId = stu?.collegeId || null;
+      }
+      if (!userCollegeId) {
+        return res.status(403).json({ success: false, message: 'Your account is not linked to a college.' });
+      }
+      if (qCollegeId && String(qCollegeId) !== String(userCollegeId)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied: You can only view buses belonging to your college.',
+        });
+      }
+      query.collegeId = userCollegeId;
     } else if (qCollegeId) {
       query.collegeId = qCollegeId;
     }
@@ -133,6 +149,13 @@ exports.getBusById = async (req, res) => {
 
     if (req.user?.role === 'admin' && !assertCollegeAccess(req, bus.collegeId?._id || bus.collegeId)) {
       return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
+    }
+
+    if ((req.user?.role === 'student' || req.user?.role === 'driver') && req.user.collegeId) {
+      const busCollege = bus.collegeId?._id || bus.collegeId;
+      if (busCollege && String(busCollege) !== String(req.user.collegeId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
+      }
     }
 
     if (bus.assignedRoute?.stops) {
@@ -369,12 +392,20 @@ exports.getBusLiveLocation = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
     }
 
+    if ((req.user?.role === 'student' || req.user?.role === 'driver') && req.user.collegeId) {
+      const busCollege = bus.collegeId?._id || bus.collegeId;
+      if (busCollege && String(busCollege) !== String(req.user.collegeId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Bus belongs to another college.' });
+      }
+    }
+
     const activeTrip = await Trip.findOne({
       bus: bus._id,
       status: { $in: ['in_progress', 'delayed'] },
-    }).select('status nextStop currentStopIndex delayMinutes delayReason startTime');
+    }).select('status tripType nextStop currentStopIndex delayMinutes delayReason startTime');
 
     let upcomingStops = [];
+    let nextStopInfo = null;
     let direction = null;
     const loc = bus.currentLocation;
 
@@ -382,16 +413,28 @@ exports.getBusLiveLocation = async (req, res) => {
       direction = headingToDirection(loc.heading || 0);
       if (bus.assignedRoute?.stops?.length > 0) {
         const sortedStops = bus.assignedRoute.stops.slice().sort((a, b) => a.order - b.order);
-        const info = determineNextStop(
+        const isReturn = activeTrip?.tripType === 'evening_drop';
+        nextStopInfo = determineNextStop(
           loc.latitude,
           loc.longitude,
           sortedStops,
           loc.speed || 28,
-          bus.assignedRoute.legDistances || [],
-          bus.assignedRoute.legDurations || []
+          isReturn && bus.assignedRoute.returnLegDistances?.length
+            ? bus.assignedRoute.returnLegDistances
+            : bus.assignedRoute.legDistances || [],
+          isReturn && bus.assignedRoute.returnLegDurations?.length
+            ? bus.assignedRoute.returnLegDurations
+            : bus.assignedRoute.legDurations || [],
+          {
+            direction: isReturn ? 'return' : 'onward',
+            roadGeometry:
+              isReturn && bus.assignedRoute.returnRoadGeometry?.length
+                ? bus.assignedRoute.returnRoadGeometry
+                : bus.assignedRoute.roadGeometry || [],
+          }
         );
-        if (info) {
-          upcomingStops = info.upcomingStops;
+        if (nextStopInfo) {
+          upcomingStops = nextStopInfo.upcomingStops;
         }
       }
     }
@@ -403,13 +446,15 @@ exports.getBusLiveLocation = async (req, res) => {
       busNumber: bus.busNumber,
       registrationNumber: bus.registrationNumber,
       status: bus.status,
-      deviceStatus: bus.deviceStatus,
-      location: bus.currentLocation,
-      direction,
+      tripStarted: Boolean(activeTrip),
+      deviceStatus: activeTrip ? bus.deviceStatus : 'offline',
+      location: activeTrip ? bus.currentLocation : null,
+      direction: activeTrip ? direction : null,
       driver: bus.assignedDriver,
       route: bus.assignedRoute,
       trip: activeTrip,
-      upcomingStops,
+      nextStopInfo: activeTrip ? nextStopInfo : null,
+      upcomingStops: activeTrip ? upcomingStops : [],
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

@@ -195,13 +195,25 @@ exports.updateTripLocation = async (req, res) => {
     let upcomingStops = [];
     if (trip.route && trip.route.stops && trip.route.stops.length > 0) {
       const sortedStops = trip.route.stops.slice().sort((a, b) => a.order - b.order);
+      const isReturn = trip.tripType === 'evening_drop';
       const nextStopInfo = determineNextStop(
         Number(latitude),
         Number(longitude),
         sortedStops,
         Number(speed),
-        trip.route.legDistances || [],
-        trip.route.legDurations || []
+        isReturn && trip.route.returnLegDistances?.length
+          ? trip.route.returnLegDistances
+          : trip.route.legDistances || [],
+        isReturn && trip.route.returnLegDurations?.length
+          ? trip.route.returnLegDurations
+          : trip.route.legDurations || [],
+        {
+          direction: isReturn ? 'return' : 'onward',
+          roadGeometry:
+            isReturn && trip.route.returnRoadGeometry?.length
+              ? trip.route.returnRoadGeometry
+              : trip.route.roadGeometry || [],
+        }
       );
       if (nextStopInfo) {
         trip.nextStop = {

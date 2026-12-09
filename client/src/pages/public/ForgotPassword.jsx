@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { authAPI } from '../../services/api';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { Mail, KeyRound, ArrowLeft, CheckCircle2, AlertCircle, RefreshCw, Lock } from 'lucide-react';
 
 export default function ForgotPassword() {
@@ -158,9 +159,13 @@ export default function ForgotPassword() {
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full py-2.5 px-4 rounded-xl bg-campus-navy hover:bg-campus-royal text-white font-semibold text-xs shadow-sm transition disabled:opacity-70"
+                className="w-full py-2.5 px-4 rounded-xl bg-campus-navy hover:bg-campus-royal text-white font-semibold text-xs shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-70"
               >
-                {loading ? 'Sending OTP...' : 'Send OTP to Email'}
+                {loading ? (
+                  <LoadingSpinner size="sm" color="white" inline label="Sending OTP..." />
+                ) : (
+                  'Send OTP to Email'
+                )}
               </button>
             </form>
           )}
@@ -168,7 +173,7 @@ export default function ForgotPassword() {
           {step === 2 && (
             <form onSubmit={handleVerifyOtp} className="space-y-4">
               <p className="text-xs text-campus-muted text-center">
-                Enter the 6-digit OTP sent to <strong>{email}</strong>
+                Enter the 6-digit OTP sent to <strong>{email}</strong> (valid for 5 minutes)
               </p>
 
               <div>
@@ -187,9 +192,13 @@ export default function ForgotPassword() {
               <button
                 type="submit"
                 disabled={loading || otp.length < 6}
-                className="w-full py-2.5 px-4 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white font-semibold text-xs shadow-sm transition disabled:opacity-60"
+                className="w-full py-2.5 px-4 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white font-semibold text-xs shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-60"
               >
-                {loading ? 'Verifying OTP...' : 'Verify OTP'}
+                {loading ? (
+                  <LoadingSpinner size="sm" color="white" inline label="Verifying OTP..." />
+                ) : (
+                  'Verify OTP'
+                )}
               </button>
 
               <div className="flex items-center justify-between text-xs pt-1">
@@ -260,9 +269,13 @@ export default function ForgotPassword() {
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full py-2.5 px-4 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white font-semibold text-xs shadow-sm transition disabled:opacity-60"
+                className="w-full py-2.5 px-4 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white font-semibold text-xs shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-60"
               >
-                {loading ? 'Updating Password...' : 'Reset Password'}
+                {loading ? (
+                  <LoadingSpinner size="sm" color="white" inline label="Updating Password..." />
+                ) : (
+                  'Reset Password'
+                )}
               </button>
             </form>
           )}

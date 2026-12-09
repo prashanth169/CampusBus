@@ -27,6 +27,31 @@ const routeStopSchema = new mongoose.Schema(
       type: Number,
       required: true,
     },
+    direction: {
+      type: String,
+      enum: ['onward', 'return', 'both'],
+      default: 'both',
+    },
+    effectiveLatitude: {
+      type: Number,
+      default: null,
+    },
+    effectiveLongitude: {
+      type: Number,
+      default: null,
+    },
+    roadSegmentId: {
+      type: String,
+      default: '',
+    },
+    roadName: {
+      type: String,
+      default: '',
+    },
+    snapped: {
+      type: Boolean,
+      default: false,
+    },
     scheduledTimeOffsetMinutes: {
       type: Number,
       default: 0,

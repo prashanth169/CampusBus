@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import { collegeAPI } from '../../services/api';
 import GoogleSignInButton from '../../components/GoogleSignInButton';
 import SearchableSelect from '../../components/SearchableSelect';
+import LoadingSpinner from '../../components/LoadingSpinner';
 import { Bus, Lock, Mail, AlertCircle, ArrowRight, UserPlus, ShieldCheck } from 'lucide-react';
 
 export default function Login() {
@@ -61,13 +62,15 @@ export default function Login() {
     }
   };
 
-  const handleGoogleCredential = async (credential) => {
+  const handleGoogleCredential = async (tokenPayload) => {
+    const authPayload =
+      typeof tokenPayload === 'string' ? { credential: tokenPayload } : tokenPayload || {};
     setError('');
     setLoading(true);
     try {
-      const res = await googleLogin({ credential, role });
+      const res = await googleLogin({ ...authPayload, role });
       if (res.needsCollegeSelection) {
-        setPendingGoogleCredential(credential);
+        setPendingGoogleCredential(authPayload);
         setGoogleProfile(res.googleProfile);
       } else if (res.success && res.user) {
         redirectByRole(res.user);
@@ -90,8 +93,12 @@ export default function Login() {
     setError('');
     setLoading(true);
     try {
+      const authPayload =
+        typeof pendingGoogleCredential === 'string'
+          ? { credential: pendingGoogleCredential }
+          : pendingGoogleCredential || {};
       const res = await googleLogin({
-        credential: pendingGoogleCredential,
+        ...authPayload,
         collegeId: selectedCollegeId,
         role: 'student',
       });
@@ -256,7 +263,7 @@ export default function Login() {
                   className="w-full mt-2 py-2.5 px-4 rounded-xl bg-campus-navy hover:bg-campus-royal text-white font-semibold text-xs shadow-sm hover:shadow-card transition flex items-center justify-center gap-2 disabled:opacity-70"
                 >
                   {loading ? (
-                    <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                    <LoadingSpinner size="sm" color="white" inline label="Signing in..." />
                   ) : (
                     <>
                       <span>Sign In as {role.charAt(0).toUpperCase() + role.slice(1)}</span>
@@ -281,6 +288,7 @@ export default function Login() {
                     onCredential={handleGoogleCredential}
                     onError={(msg) => setError(msg)}
                     disabled={loading}
+                    authenticating={loading}
                   />
                 </div>
               </div>

@@ -293,6 +293,7 @@ exports.deleteStudent = async (req, res) => {
 exports.getMyStudentDashboard = async (req, res) => {
   try {
     let student = await Student.findOne({ user: req.user._id })
+      .populate('user', 'fullName email mobileNumber avatar collegeName collegeId')
       .populate('collegeId', 'collegeName code location address')
       .populate({
         path: 'assignedBus',
@@ -313,7 +314,9 @@ exports.getMyStudentDashboard = async (req, res) => {
         user: req.user._id,
         collegeId: req.user.collegeId || null,
       });
-      student = await Student.findById(student._id).populate('collegeId', 'collegeName code location address');
+      student = await Student.findById(student._id)
+        .populate('user', 'fullName email mobileNumber avatar collegeName collegeId')
+        .populate('collegeId', 'collegeName code location address');
     }
 
     if (!student) {
@@ -351,6 +354,129 @@ exports.getMyStudentDashboard = async (req, res) => {
       route: student.assignedRoute,
       assignedStop: student.assignedStop,
       activeTrip,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Update current student's profile & preferred boarding bus/stop within their college
+ * PUT /api/students/me/profile
+ */
+exports.updateMyProfile = async (req, res) => {
+  try {
+    const {
+      fullName,
+      mobileNumber,
+      department,
+      year,
+      rollNumber,
+      assignedBus,
+      assignedRoute,
+      assignedStop,
+    } = req.body;
+
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (fullName !== undefined && String(fullName).trim()) {
+      user.fullName = String(fullName).trim();
+    }
+    if (mobileNumber !== undefined) {
+      const cleaned = String(mobileNumber).trim();
+      user.mobileNumber = cleaned || undefined;
+    }
+    await user.save();
+
+    let student = await Student.findOne({ user: user._id });
+    if (!student) {
+      student = new Student({ user: user._id, collegeId: user.collegeId || null });
+    }
+
+    if (department !== undefined) student.department = String(department).trim();
+    if (year !== undefined) student.year = String(year).trim();
+    if (rollNumber !== undefined && String(rollNumber).trim()) {
+      student.rollNumber = String(rollNumber).trim();
+    }
+
+    const studentCollegeId = student.collegeId || user.collegeId;
+
+    if (assignedBus !== undefined) {
+      if (!assignedBus) {
+        student.assignedBus = null;
+        if (assignedRoute === undefined) student.assignedRoute = null;
+      } else {
+        const busDoc = await Bus.findById(assignedBus);
+        if (!busDoc) {
+          return res.status(404).json({ success: false, message: 'Selected bus not found.' });
+        }
+        if (studentCollegeId && String(busDoc.collegeId) !== String(studentCollegeId)) {
+          return res.status(403).json({
+            success: false,
+            message: 'You can only select a bus belonging to your college.',
+          });
+        }
+        student.assignedBus = busDoc._id;
+        if (assignedRoute === undefined && busDoc.assignedRoute) {
+          student.assignedRoute = busDoc.assignedRoute;
+        }
+      }
+    }
+
+    if (assignedRoute !== undefined) {
+      if (!assignedRoute) {
+        student.assignedRoute = null;
+      } else {
+        const routeDoc = await Route.findById(assignedRoute);
+        if (!routeDoc) {
+          return res.status(404).json({ success: false, message: 'Selected route not found.' });
+        }
+        if (studentCollegeId && String(routeDoc.collegeId) !== String(studentCollegeId)) {
+          return res.status(403).json({
+            success: false,
+            message: 'You can only select a route belonging to your college.',
+          });
+        }
+        student.assignedRoute = routeDoc._id;
+      }
+    }
+
+    if (assignedStop !== undefined) {
+      student.assignedStop = assignedStop || null;
+    }
+
+    await student.save();
+
+    const populated = await Student.findById(student._id)
+      .populate('user', 'fullName email mobileNumber avatar collegeName collegeId')
+      .populate('collegeId', 'collegeName code location address')
+      .populate({
+        path: 'assignedBus',
+        populate: { path: 'assignedDriver', populate: { path: 'user', select: 'fullName' } },
+      })
+      .populate({
+        path: 'assignedRoute',
+        populate: { path: 'stops.stop' },
+      })
+      .populate('assignedStop');
+
+    return res.status(200).json({
+      success: true,
+      message: 'Profile updated successfully.',
+      user: {
+        id: user._id,
+        fullName: user.fullName,
+        email: user.email,
+        mobileNumber: user.mobileNumber || '',
+        role: user.role,
+        collegeId: user.collegeId || null,
+        collegeName: user.collegeName || '',
+        avatar: user.avatar || '',
+      },
+      student: populated,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

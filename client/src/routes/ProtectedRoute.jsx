@@ -1,6 +1,7 @@
 import React from 'react';
 import { Navigate, Outlet } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import LoadingSpinner from '../components/LoadingSpinner';
 
 export default function ProtectedRoute({ allowedRoles = [] }) {
   const { user, loading, isAuthenticated } = useAuth();
@@ -8,10 +9,7 @@ export default function ProtectedRoute({ allowedRoles = [] }) {
   if (loading) {
     return (
       <div className="h-screen w-full flex items-center justify-center bg-campus-bg">
-        <div className="text-center">
-          <div className="w-10 h-10 border-4 border-campus-royal border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>
-          <p className="text-sm font-medium text-campus-muted">Authenticating CampusBus...</p>
-        </div>
+        <LoadingSpinner size="lg" label="Authenticating CampusBus..." />
       </div>
     );
   }
