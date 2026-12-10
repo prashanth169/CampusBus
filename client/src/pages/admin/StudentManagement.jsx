@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { studentAPI, busAPI, stopAPI, routeAPI, collegeAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import SearchableSelect from '../../components/SearchableSelect';
+import { smartFuzzyFilter } from '../../utils/fuzzySearch';
 import { Users, Plus, Search, Edit2, Trash2, Download, X } from 'lucide-react';
 
 export default function StudentManagement() {
@@ -146,16 +147,14 @@ export default function StudentManagement() {
     a.click();
   };
 
-  const filtered = students.filter((s) => {
-    const q = search.toLowerCase();
-    return (
-      s.rollNumber?.toLowerCase().includes(q) ||
-      s.user?.fullName?.toLowerCase().includes(q) ||
-      s.user?.email?.toLowerCase().includes(q) ||
-      s.department?.toLowerCase().includes(q) ||
-      s.collegeId?.collegeName?.toLowerCase().includes(q)
-    );
-  });
+  const filtered = smartFuzzyFilter(students, search, [
+    { name: 'rollNumber', weight: 2.2 },
+    { name: 'user.fullName', weight: 2 },
+    { name: 'user.email', weight: 1.5 },
+    { name: 'department', weight: 1.3 },
+    { name: 'collegeId.collegeName', weight: 1.2 },
+    { name: 'assignedStop.name', weight: 1.4 },
+  ]);
 
   return (
     <div className="space-y-6">

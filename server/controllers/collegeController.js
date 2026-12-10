@@ -1,6 +1,7 @@
 const College = require('../models/College');
 const Route = require('../models/Route');
 const Bus = require('../models/Bus');
+const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
 const { assertCollegeAccess } = require('../middleware/auth');
 
 /**
@@ -17,15 +18,19 @@ exports.getColleges = async (req, res) => {
       query.isActive = { $ne: false };
     }
 
-    if (search && search.trim()) {
-      const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      query.$or = [{ collegeName: regex }, { location: regex }, { city: regex }, { code: regex }];
-    }
-
-    const colleges = await College.find(query)
+    let colleges = await College.find(query)
       .select('collegeName code location address city state latitude longitude status isActive')
       .sort({ collegeName: 1 })
       .lean();
+
+    if (search && search.trim()) {
+      colleges = fuzzyFilterAndRank(colleges, search.trim(), (c) => [
+        c.collegeName,
+        c.code,
+        c.location,
+        c.city,
+      ]);
+    }
 
     return res.status(200).json({
       success: true,

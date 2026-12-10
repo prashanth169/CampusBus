@@ -5,6 +5,7 @@ const Bus = require('../models/Bus');
 const Student = require('../models/Student');
 const College = require('../models/College');
 const { calculateRoadRoute, alignStopsToMainRoadAndDirections } = require('../services/routingService');
+const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 async function buildBidirectionalRoutePaths(orderedWaypoints, forceRealignStops = false) {
@@ -117,7 +118,7 @@ exports.getAllRoutes = async (req, res) => {
     }
 
     let routes = await Route.find(query)
-      .populate('collegeId', 'collegeName code location')
+      .populate('collegeId', 'collegeName code location latitude longitude')
       .populate('stops.stop')
       .lean();
 
@@ -133,59 +134,37 @@ exports.getAllRoutes = async (req, res) => {
     }));
 
     if (q && q.trim()) {
-      const term = q.trim().toLowerCase();
-      routes = routes.filter((r) => {
-        const matchesHeader =
-          (r.busNumber && r.busNumber.toLowerCase().includes(term)) ||
-          (r.code && r.code.toLowerCase().includes(term)) ||
-          (r.name && r.name.toLowerCase().includes(term)) ||
-          (r.collegeId?.collegeName && r.collegeId.collegeName.toLowerCase().includes(term)) ||
-          (r.startingLocation && r.startingLocation.toLowerCase().includes(term)) ||
-          (r.destination && r.destination.toLowerCase().includes(term)) ||
-          (r.description && r.description.toLowerCase().includes(term));
-
-        const matchesStop = (r.stops || []).some((s) => {
+      routes = fuzzyFilterAndRank(routes, q.trim(), (r) => [
+        r.busNumber,
+        r.code,
+        r.name,
+        r.collegeId?.collegeName,
+        r.startingLocation,
+        r.destination,
+        r.description,
+        ...(r.stops || []).flatMap((s) => {
           const st = s.stop || s;
-          if (!st) return false;
-          return (
-            (st.name && st.name.toLowerCase().includes(term)) ||
-            (st.area && st.area.toLowerCase().includes(term)) ||
-            (st.address && st.address.toLowerCase().includes(term)) ||
-            (st.landmark && st.landmark.toLowerCase().includes(term))
-          );
-        });
-
-        return matchesHeader || matchesStop;
-      });
+          return [st?.name, st?.area, st?.address, st?.landmark];
+        }),
+      ]);
     }
 
     if (busNumber && busNumber.trim()) {
-      const bTerm = busNumber.trim().toLowerCase();
-      routes = routes.filter(
-        (r) =>
-          (r.busNumber && r.busNumber.toLowerCase().includes(bTerm)) ||
-          (r.code && r.code.toLowerCase().includes(bTerm))
-      );
+      routes = fuzzyFilterAndRank(routes, busNumber.trim(), (r) => [r.busNumber, r.code, r.name]);
     }
 
     if (stopQuery && stopQuery.trim()) {
-      const sTerm = stopQuery.trim().toLowerCase();
-      routes = routes.filter((r) =>
-        (r.stops || []).some((s) => (s.stop?.name || s.name || '').toLowerCase().includes(sTerm))
+      routes = fuzzyFilterAndRank(routes, stopQuery.trim(), (r) =>
+        (r.stops || []).flatMap((s) => [s.stop?.name || s.name, s.stop?.area])
       );
     }
 
     if (area && area.trim()) {
-      const aTerm = area.trim().toLowerCase();
-      routes = routes.filter(
-        (r) =>
-          r.startingLocation?.toLowerCase().includes(aTerm) ||
-          (r.stops || []).some(
-            (s) =>
-              s.stop?.area?.toLowerCase().includes(aTerm) ||
-              (s.stop?.name || s.name || '').toLowerCase().includes(aTerm)
-          )
-      );
+      routes = fuzzyFilterAndRank(routes, area.trim(), (r) => [
+        r.startingLocation,
+        r.destination,
+        ...(r.stops || []).flatMap((s) => [s.stop?.area, s.stop?.name || s.name]),
+      ]);
     }
 
     return res.status(200).json({

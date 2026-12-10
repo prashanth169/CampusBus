@@ -2,11 +2,13 @@ import React, { useState, useEffect } from 'react';
 import { driverAPI } from '../../services/api';
 import UniversalMap from '../../components/UniversalMap';
 import LoadingSpinner from '../../components/LoadingSpinner';
+import { getOrderedRouteSequence, getDefaultTravelDirection } from '../../utils/routeSequence';
 import { Compass, MapPin, Users, Bus } from 'lucide-react';
 
 export default function AssignedRoute() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [viewDirection, setViewDirection] = useState(() => getDefaultTravelDirection(null));
 
   useEffect(() => {
     const load = async () => {
@@ -34,7 +36,8 @@ export default function AssignedRoute() {
 
   const route = data?.route;
   const bus = data?.bus;
-  const stops = route?.stops || [];
+  const orderedRoute = getOrderedRouteSequence(route, viewDirection, data?.college);
+  const stops = orderedRoute.stops;
   const students = data?.students || [];
 
   return (
@@ -62,15 +65,42 @@ export default function AssignedRoute() {
 
       {/* Map */}
       <div className="bg-white p-5 rounded-2xl border border-campus-border shadow-soft">
-        <h2 className="text-sm font-bold text-campus-navy mb-3">Assigned Route Path & Waypoints</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h2 className="text-sm font-bold text-campus-navy">Assigned Route Path & Waypoints</h2>
+          <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-semibold">
+            <button
+              type="button"
+              onClick={() => setViewDirection('stops_to_college')}
+              className={`px-2.5 py-1 rounded-lg transition ${
+                viewDirection === 'stops_to_college'
+                  ? 'bg-white text-campus-navy shadow-xs font-bold'
+                  : 'text-campus-muted'
+              }`}
+            >
+              Stops → College
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewDirection('college_to_stops')}
+              className={`px-2.5 py-1 rounded-lg transition ${
+                viewDirection === 'college_to_stops'
+                  ? 'bg-white text-campus-navy shadow-xs font-bold'
+                  : 'text-campus-muted'
+              }`}
+            >
+              College → Stops
+            </button>
+          </div>
+        </div>
         <UniversalMap
           stops={stops}
-          roadGeometry={route?.roadGeometry || []}
+          roadGeometry={orderedRoute.roadGeometry || []}
           routeColor={route?.color || '#2563EB'}
           routingStatus={route?.routingStatus || 'ok'}
           routingError={route?.routingError || ''}
           busLocation={bus?.status === 'on_trip' ? bus?.currentLocation : null}
           busNumber={bus?.busNumber}
+          contextKey={`${route?._id || 'drv_route'}:${viewDirection}`}
           height="400px"
         />
       </div>

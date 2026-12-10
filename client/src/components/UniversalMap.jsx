@@ -1,6 +1,6 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Maximize2, Minimize2, Crosshair } from 'lucide-react';
 
 const HYDERABAD_DEFAULT_CENTER = [17.385, 78.44];
 
@@ -38,7 +38,7 @@ const createStopIcon = (order = 1, state = 'upcoming', label = null) => {
   } else if (state === 'highlight') {
     bg = '#2563EB';
     scale = 1.2;
-  } else if (state === 'destination') {
+  } else if (state === 'destination' || state === 'college_origin') {
     bg = '#DC2626';
     scale = 1.15;
   }
@@ -61,6 +61,8 @@ export default function UniversalMap({
   busLocation = null,
   busMeta = null,
   studentLocation = null,
+  studentToStopGeometry = [],
+  studentTravelMode = 'walking',
   buses = [],
   routes = [],
   stops = [],
@@ -75,10 +77,30 @@ export default function UniversalMap({
   height = '450px',
   className = '',
   fitOnLoad = true,
+  contextKey = '',
 }) {
+  const wrapperRef = useRef(null);
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const layersRef = useRef([]);
+
+  // Viewport persistence refs so polling/state updates NEVER override user's manual zoom or pan
+  const hasFittedRef = useRef(false);
+  const lastContextKeyRef = useRef('');
+  const userInteractedRef = useRef(false);
+  const isProgrammaticMoveRef = useRef(false);
+  const lastBoundsRef = useRef(null);
+
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [userMovedMap, setUserMovedMap] = useState(false);
+
+  const derivedContextKey =
+    contextKey ||
+    [
+      busNumber,
+      routes.map((r) => r._id).join(','),
+      stops.map((s) => `${s.stop?._id || s._id || s.name}:${s.order}`).join('|'),
+    ].join('::');
 
   const hasSingleRouteError =
     routes.length === 0 &&
@@ -89,19 +111,93 @@ export default function UniversalMap({
     (r) => (r.stops?.length || 0) >= 2 && (r.routingStatus === 'error' || !r.roadGeometry || r.roadGeometry.length < 2)
   );
 
+  // Sync browser native Fullscreen state on Escape key
+  useEffect(() => {
+    const onFsChange = () => {
+      const nativeActive = document.fullscreenElement === wrapperRef.current;
+      if (!nativeActive && document.fullscreenElement === null) {
+        // Only sync down if user exited native fullscreen with Escape
+        setIsFullscreen((prev) => (prev ? false : prev));
+      }
+      setTimeout(() => mapInstanceRef.current?.invalidateSize({ pan: false }), 120);
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Re-measure Leaflet container whenever fullscreen mode toggles without resetting zoom
+  useEffect(() => {
+    const t1 = setTimeout(() => mapInstanceRef.current?.invalidateSize({ pan: false }), 60);
+    const t2 = setTimeout(() => mapInstanceRef.current?.invalidateSize({ pan: false }), 260);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [isFullscreen]);
+
+  // Clean unmount for map instance only
+  useEffect(() => {
+    return () => {
+      if (mapInstanceRef.current) {
+        mapInstanceRef.current.remove();
+        mapInstanceRef.current = null;
+      }
+    };
+  }, []);
+
+  // Reset initial-fit gate strictly when the actual route/bus/direction context changes
+  useEffect(() => {
+    if (lastContextKeyRef.current !== derivedContextKey) {
+      lastContextKeyRef.current = derivedContextKey;
+      hasFittedRef.current = false;
+      userInteractedRef.current = false;
+      setUserMovedMap(false);
+    }
+  }, [derivedContextKey]);
+
+  const toggleFullscreen = async () => {
+    const nextState = !isFullscreen;
+    setIsFullscreen(nextState);
+    try {
+      if (nextState && wrapperRef.current?.requestFullscreen) {
+        await wrapperRef.current.requestFullscreen();
+      } else if (!nextState && document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch (e) {
+      // CSS fixed-viewport fallback handles embedded frames or iOS where Fullscreen API is blocked
+    }
+  };
+
+  const handleRecenter = () => {
+    const map = mapInstanceRef.current;
+    if (!map || !lastBoundsRef.current) return;
+    isProgrammaticMoveRef.current = true;
+    try {
+      map.fitBounds(lastBoundsRef.current, { padding: [36, 36], maxZoom: 15 });
+      userInteractedRef.current = false;
+      hasFittedRef.current = true;
+      setUserMovedMap(false);
+    } finally {
+      setTimeout(() => {
+        isProgrammaticMoveRef.current = false;
+      }, 250);
+    }
+  };
+
   useEffect(() => {
     if (!mapContainerRef.current) return;
 
     if (!mapInstanceRef.current) {
       const initialLat =
         busLocation?.latitude ||
-        stops[0]?.latitude ||
         stops[0]?.stop?.latitude ||
+        stops[0]?.latitude ||
         HYDERABAD_DEFAULT_CENTER[0];
       const initialLng =
         busLocation?.longitude ||
-        stops[0]?.longitude ||
         stops[0]?.stop?.longitude ||
+        stops[0]?.longitude ||
         HYDERABAD_DEFAULT_CENTER[1];
 
       const map = L.map(mapContainerRef.current, {
@@ -117,6 +213,20 @@ export default function UniversalMap({
         attribution: '&copy; OpenStreetMap contributors | Campus Bus Mate',
         maxZoom: 19,
       }).addTo(map);
+
+      // Mark manual user zoom/drag so periodic telemetry refreshes never reset viewport
+      map.on('zoomstart', () => {
+        if (!isProgrammaticMoveRef.current) {
+          userInteractedRef.current = true;
+          setUserMovedMap(true);
+        }
+      });
+      map.on('dragstart', () => {
+        if (!isProgrammaticMoveRef.current) {
+          userInteractedRef.current = true;
+          setUserMovedMap(true);
+        }
+      });
 
       mapInstanceRef.current = map;
     }
@@ -172,7 +282,20 @@ export default function UniversalMap({
       roadGeometry.forEach((pt) => boundsPoints.push(pt));
     }
 
-    // 3. Stops Markers in Sequence
+    // 2.5 Student-to-Stop Mode Polyline (Walking / Bike / Car)
+    if (Array.isArray(studentToStopGeometry) && studentToStopGeometry.length >= 2) {
+      const modeColor =
+        studentTravelMode === 'car' ? '#7C3AED' : studentTravelMode === 'bike' ? '#0284C7' : '#0D9488';
+      const studentRoutePoly = L.polyline(studentToStopGeometry, {
+        color: modeColor,
+        weight: 4,
+        opacity: 0.9,
+        dashArray: studentTravelMode === 'walking' ? '6, 8' : undefined,
+      }).addTo(map);
+      layersRef.current.push(studentRoutePoly);
+    }
+
+    // 3. Stops Markers in Travel Sequence
     if (stops && stops.length > 0) {
       stops.forEach((s, idx) => {
         const stopObj = s.stop || s;
@@ -184,9 +307,13 @@ export default function UniversalMap({
         if (typeof lat === 'number' && typeof lng === 'number') {
           boundsPoints.push([lat, lng]);
 
+          const upperName = name.toUpperCase();
+          const isCampusTerminal = upperName === 'VCE' || upperName === 'CBIT' || upperName.includes('CAMPUS MAIN');
           let state = 'upcoming';
-          if (idx === stops.length - 1 && (name.toUpperCase() === 'VCE' || name.toUpperCase() === 'CBIT')) {
+          if (idx === stops.length - 1 && isCampusTerminal) {
             state = 'destination';
+          } else if (idx === 0 && isCampusTerminal) {
+            state = 'college_origin';
           } else if (highlightStopName && name.toLowerCase().includes(highlightStopName.toLowerCase())) {
             state = 'highlight';
           } else if (nextStopName && name === nextStopName) {
@@ -196,7 +323,7 @@ export default function UniversalMap({
           }
 
           const marker = L.marker([lat, lng], {
-            icon: createStopIcon(order, state, state === 'destination' ? name.toUpperCase() : null),
+            icon: createStopIcon(order, state, isCampusTerminal && (idx === 0 || idx === stops.length - 1) ? `${order}·${upperName}` : null),
             zIndexOffset: state === 'highlight' || state === 'next' ? 600 : 100,
           })
             .addTo(map)
@@ -237,7 +364,7 @@ export default function UniversalMap({
       });
     }
 
-    // 4.5 Student Current Location Pin (when user granted GPS permission)
+    // 4.5 Student Current Location Pin
     if (
       studentLocation &&
       typeof studentLocation.latitude === 'number' &&
@@ -284,15 +411,34 @@ export default function UniversalMap({
       layersRef.current.push(singleBusMarker);
     }
 
-    if (fitOnLoad && boundsPoints.length > 0) {
+    if (boundsPoints.length > 0) {
       try {
-        map.fitBounds(L.latLngBounds(boundsPoints), { padding: [36, 36], maxZoom: 15 });
+        lastBoundsRef.current = L.latLngBounds(boundsPoints);
       } catch (e) {}
     }
 
+    // Fit map ONLY once when context first loads and ONLY if user hasn't manually zoomed/panned
+    if (
+      fitOnLoad &&
+      boundsPoints.length > 0 &&
+      !hasFittedRef.current &&
+      !userInteractedRef.current
+    ) {
+      isProgrammaticMoveRef.current = true;
+      try {
+        map.fitBounds(L.latLngBounds(boundsPoints), { padding: [36, 36], maxZoom: 15 });
+        hasFittedRef.current = true;
+      } catch (e) {
+      } finally {
+        setTimeout(() => {
+          isProgrammaticMoveRef.current = false;
+        }, 250);
+      }
+    }
+
     setTimeout(() => {
-      map.invalidateSize();
-    }, 150);
+      mapInstanceRef.current?.invalidateSize({ pan: false });
+    }, 100);
   }, [
     busLocation?.latitude,
     busLocation?.longitude,
@@ -303,6 +449,8 @@ export default function UniversalMap({
     busMeta?.direction,
     studentLocation?.latitude,
     studentLocation?.longitude,
+    studentToStopGeometry,
+    studentTravelMode,
     buses,
     routes,
     stops,
@@ -314,14 +462,26 @@ export default function UniversalMap({
     highlightStopName,
     currentStopOrder,
     fitOnLoad,
+    derivedContextKey,
   ]);
 
   return (
-    <div className={`relative w-full rounded-xl overflow-hidden border border-campus-border shadow-soft bg-white ${className}`}>
-      <div ref={mapContainerRef} style={{ height }} className="w-full min-h-[280px]" />
+    <div
+      ref={wrapperRef}
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-[9999] w-screen h-screen bg-white flex flex-col'
+          : `relative w-full rounded-xl overflow-hidden border border-campus-border shadow-soft bg-white ${className}`
+      }
+    >
+      <div
+        ref={mapContainerRef}
+        style={{ height: isFullscreen ? '100%' : height }}
+        className="w-full min-h-[280px] flex-1"
+      />
 
       {(hasSingleRouteError || failedMultiRoutes.length > 0) && (
-        <div className="absolute bottom-3 left-3 right-3 z-[400] bg-rose-50/95 backdrop-blur border border-rose-300 text-rose-800 px-3.5 py-2.5 rounded-xl shadow-card flex items-center gap-2 text-xs font-medium">
+        <div className="absolute bottom-3 left-3 right-3 z-[450] bg-rose-50/95 backdrop-blur border border-rose-300 text-rose-800 px-3.5 py-2.5 rounded-xl shadow-card flex items-center gap-2 text-xs font-medium">
           <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
           <span>
             {hasSingleRouteError
@@ -331,9 +491,42 @@ export default function UniversalMap({
         </div>
       )}
 
-      <div className="hidden sm:flex absolute top-3 right-3 z-[400] bg-white/95 backdrop-blur px-3 py-1.5 rounded-lg border border-campus-border shadow-card items-center gap-2 text-[11px] font-semibold text-campus-navy">
-        <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-        <span>Road Network</span>
+      {/* Top-Right Controls: Status Badge + Optional Recenter + Full Screen Toggle */}
+      <div className="absolute top-3 right-3 z-[500] flex items-center gap-2">
+        <div className="hidden sm:flex bg-white/95 backdrop-blur px-2.5 py-1.5 rounded-lg border border-campus-border shadow-card items-center gap-1.5 text-[11px] font-semibold text-campus-navy">
+          <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+          <span>Road Network</span>
+        </div>
+
+        {userMovedMap && (
+          <button
+            type="button"
+            onClick={handleRecenter}
+            title="Fit route to view"
+            aria-label="Fit route to view"
+            className="bg-white/95 hover:bg-slate-50 backdrop-blur px-2.5 py-1.5 rounded-lg border border-campus-border shadow-card text-[11px] font-semibold text-campus-navy flex items-center gap-1 transition"
+          >
+            <Crosshair className="w-3.5 h-3.5 text-campus-royal" />
+            <span className="hidden sm:inline">Fit</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={toggleFullscreen}
+          title={isFullscreen ? 'Exit Full Screen' : 'Expand Full Screen'}
+          aria-label={isFullscreen ? 'Exit Full Screen' : 'Expand Full Screen'}
+          className="bg-white/95 hover:bg-slate-50 backdrop-blur p-2 sm:px-2.5 sm:py-1.5 rounded-lg border border-campus-border shadow-card text-campus-navy flex items-center gap-1.5 text-[11px] font-bold transition"
+        >
+          {isFullscreen ? (
+            <>
+              <Minimize2 className="w-4 h-4 text-rose-600" />
+              <span>Exit Full Screen</span>
+            </>
+          ) : (
+            <Maximize2 className="w-4 h-4 text-campus-royal" />
+          )}
+        </button>
       </div>
     </div>
   );

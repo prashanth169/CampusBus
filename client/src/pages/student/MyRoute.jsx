@@ -4,6 +4,8 @@ import { useAuth } from '../../context/AuthContext';
 import UniversalMap from '../../components/UniversalMap';
 import SearchableSelect from '../../components/SearchableSelect';
 import LoadingSpinner from '../../components/LoadingSpinner';
+import { smartFuzzyFilter, isApproximateTextMatch } from '../../utils/fuzzySearch';
+import { getOrderedRouteSequence, getDefaultTravelDirection } from '../../utils/routeSequence';
 import { Clock, Search, Calendar, Navigation } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
@@ -29,6 +31,7 @@ export default function MyRoute() {
   const [allRoutes, setAllRoutes] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRoute, setSelectedRoute] = useState(null);
+  const [viewDirection, setViewDirection] = useState(() => getDefaultTravelDirection(null));
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -83,31 +86,23 @@ export default function MyRoute() {
     }
   };
 
-  const matchingRoutes = allRoutes.filter((r) => {
-    if (!searchQuery.trim()) return true;
-    const term = searchQuery.trim().toLowerCase();
-
-    const headerMatch =
-      r.busNumber?.toLowerCase().includes(term) ||
-      r.code?.toLowerCase().includes(term) ||
-      r.name?.toLowerCase().includes(term) ||
-      r.collegeId?.collegeName?.toLowerCase().includes(term) ||
-      r.startingLocation?.toLowerCase().includes(term) ||
-      r.destination?.toLowerCase().includes(term);
-
-    const stopMatch = (r.stops || []).some((s) => {
-      const st = s.stop;
-      if (!st) return false;
-      return (
-        st.name?.toLowerCase().includes(term) ||
-        st.area?.toLowerCase().includes(term) ||
-        st.address?.toLowerCase().includes(term) ||
-        st.landmark?.toLowerCase().includes(term)
-      );
-    });
-
-    return headerMatch || stopMatch;
-  });
+  const matchingRoutes = smartFuzzyFilter(allRoutes, searchQuery, [
+    { name: 'busNumber', weight: 2.2 },
+    { name: 'code', weight: 2 },
+    { name: 'name', weight: 1.8 },
+    { name: 'startingLocation', weight: 1.5 },
+    { name: 'destination', weight: 1.2 },
+    { name: 'collegeId.collegeName', weight: 1.2 },
+    {
+      name: 'stops',
+      weight: 1.6,
+      getFn: (r) =>
+        (r.stops || []).flatMap((s) => {
+          const st = s.stop;
+          return st ? [st.name, st.area, st.address, st.landmark] : [];
+        }),
+    },
+  ]);
 
   if (loading) {
     return <LoadingSpinner fullScreen size="lg" label="Loading route details..." />;
@@ -115,6 +110,9 @@ export default function MyRoute() {
 
   const assignedStop = myData?.assignedStop;
   const myBus = myData?.bus;
+  const orderedSelected = selectedRoute
+    ? getOrderedRouteSequence(selectedRoute, viewDirection, selectedRoute.collegeId)
+    : null;
 
   return (
     <div className="space-y-5">
@@ -190,26 +188,53 @@ export default function MyRoute() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-semibold text-campus-muted mr-1">Popular Stops:</span>
-          {QUICK_SEARCH_LOCALITIES.map((loc) => (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-semibold text-campus-muted mr-1">Popular Stops:</span>
+            {QUICK_SEARCH_LOCALITIES.map((loc) => (
+              <button
+                key={loc}
+                type="button"
+                onClick={() => setSearchQuery(loc)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                  searchQuery.toLowerCase() === loc.toLowerCase()
+                    ? 'bg-campus-navy text-white border-campus-navy'
+                    : 'bg-slate-50 text-campus-dark border-campus-border hover:bg-blue-50 hover:border-campus-royal'
+                }`}
+              >
+                {loc}
+              </button>
+            ))}
+          </div>
+
+          <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-semibold">
             <button
-              key={loc}
               type="button"
-              onClick={() => setSearchQuery(loc)}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
-                searchQuery.toLowerCase() === loc.toLowerCase()
-                  ? 'bg-campus-navy text-white border-campus-navy'
-                  : 'bg-slate-50 text-campus-dark border-campus-border hover:bg-blue-50 hover:border-campus-royal'
+              onClick={() => setViewDirection('stops_to_college')}
+              className={`px-2.5 py-1 rounded-lg transition ${
+                viewDirection === 'stops_to_college'
+                  ? 'bg-white text-campus-navy shadow-xs font-bold'
+                  : 'text-campus-muted'
               }`}
             >
-              {loc}
+              Stops → College
             </button>
-          ))}
+            <button
+              type="button"
+              onClick={() => setViewDirection('college_to_stops')}
+              className={`px-2.5 py-1 rounded-lg transition ${
+                viewDirection === 'college_to_stops'
+                  ? 'bg-white text-campus-navy shadow-xs font-bold'
+                  : 'text-campus-muted'
+              }`}
+            >
+              College → Stops
+            </button>
+          </div>
         </div>
       </div>
 
-      {selectedRoute && (
+      {selectedRoute && orderedSelected && (
         <div className="bg-white p-4 sm:p-5 rounded-2xl border border-campus-border shadow-soft space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
@@ -228,23 +253,25 @@ export default function MyRoute() {
                 </h2>
                 <p className="text-[11px] text-campus-muted">
                   Morning Pickup: <strong>{selectedRoute.morningPickupTime}</strong> • Evening Departure:{' '}
-                  <strong>{selectedRoute.eveningDepartureTime}</strong> • {selectedRoute.distanceKm} km road distance
+                  <strong>{selectedRoute.eveningDepartureTime}</strong> • {selectedRoute.distanceKm} km road distance •{' '}
+                  <strong>{orderedSelected.startingLocation} → {orderedSelected.destination}</strong>
                 </p>
               </div>
             </div>
             <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-100 text-campus-navy self-start sm:self-center">
-              {selectedRoute.stops?.length || 0} Official Stops
+              {orderedSelected.stops.length} Official Stops
             </span>
           </div>
 
           <UniversalMap
-            stops={selectedRoute.stops || []}
-            roadGeometry={selectedRoute.roadGeometry || []}
+            stops={orderedSelected.stops}
+            roadGeometry={orderedSelected.roadGeometry}
             routeColor={selectedRoute.color || '#2563EB'}
             routingStatus={selectedRoute.routingStatus || 'ok'}
             routingError={selectedRoute.routingError || ''}
             busNumber={selectedRoute.busNumber || selectedRoute.code || 'BUS'}
             highlightStopName={searchQuery.trim() || assignedStop?.name || ''}
+            contextKey={`${selectedRoute._id}:${viewDirection}`}
             height="380px"
           />
         </div>
@@ -267,6 +294,7 @@ export default function MyRoute() {
           <div className="grid grid-cols-1 gap-4">
             {matchingRoutes.map((route) => {
               const isSelected = selectedRoute?._id === route._id;
+              const orderedCard = getOrderedRouteSequence(route, viewDirection, route.collegeId);
               return (
                 <div
                   key={route._id}
@@ -289,7 +317,7 @@ export default function MyRoute() {
                           {route.collegeId?.collegeName && (
                             <span className="text-campus-teal font-semibold mr-2">{route.collegeId.collegeName} •</span>
                           )}
-                          Start: <strong>{route.startingLocation}</strong> → Destination: <strong>{route.destination}</strong>
+                          Start: <strong>{orderedCard.startingLocation}</strong> → Destination: <strong>{orderedCard.destination}</strong>
                         </p>
                       </div>
                     </div>
@@ -308,16 +336,17 @@ export default function MyRoute() {
 
                   <div className="mt-3">
                     <div className="text-[11px] font-semibold text-campus-muted mb-2">
-                      Complete Stop Sequence ({route.stops?.length || 0} stops):
+                      Complete Stop Sequence ({orderedCard.stops.length} stops •{' '}
+                      {viewDirection === 'college_to_stops' ? 'College → Stops' : 'Stops → College'}):
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {(route.stops || []).map((s, idx) => {
+                      {orderedCard.stops.map((s, idx) => {
                         const stName = s.stop?.name || '';
                         const stArea = s.stop?.area || '';
                         const isSearchHit =
                           searchQuery.trim() &&
-                          (stName.toLowerCase().includes(searchQuery.trim().toLowerCase()) ||
-                            stArea.toLowerCase().includes(searchQuery.trim().toLowerCase()));
+                          (isApproximateTextMatch(stName, searchQuery) ||
+                            isApproximateTextMatch(stArea, searchQuery));
                         const isMyStop = assignedStop && s.stop?._id === assignedStop._id;
 
                         return (
@@ -331,10 +360,10 @@ export default function MyRoute() {
                                   : 'bg-slate-50 text-campus-dark border-campus-border'
                               }`}
                             >
-                              <span className="opacity-65">{idx + 1}.</span>
+                              <span className="opacity-65">{s.order || idx + 1}.</span>
                               {stName}
                             </span>
-                            {idx < route.stops.length - 1 && (
+                            {idx < orderedCard.stops.length - 1 && (
                               <span className="text-slate-400 text-[10px]">→</span>
                             )}
                           </React.Fragment>

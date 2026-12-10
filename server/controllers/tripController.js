@@ -3,7 +3,9 @@ const Bus = require('../models/Bus');
 const Driver = require('../models/Driver');
 const BusLocation = require('../models/BusLocation');
 const Route = require('../models/Route');
-const { determineNextStop, headingToDirection } = require('../services/geoService');
+const { headingToDirection } = require('../services/geoService');
+const { computeLiveTripProgress } = require('../services/tripProgressHelper');
+const { getOrderedRouteSequence } = require('../utils/scheduleUtils');
 const { createAndSendNotification } = require('../services/notificationService');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
@@ -70,9 +72,13 @@ exports.startTrip = async (req, res) => {
       });
     }
 
-    const route = await Route.findById(bus.assignedRoute._id || bus.assignedRoute).populate('stops.stop');
-    const firstStop = route?.stops?.[0]?.stop || null;
-    const collegeId = bus.collegeId || driver.collegeId || route?.collegeId || null;
+    const route = await Route.findById(bus.assignedRoute._id || bus.assignedRoute)
+      .populate('collegeId', 'collegeName code latitude longitude')
+      .populate('stops.stop');
+    const travelDirection = tripType === 'evening_drop' ? 'college_to_stops' : 'stops_to_college';
+    const seq = getOrderedRouteSequence(route, travelDirection);
+    const firstStop = seq.stops?.[0]?.stop || route?.stops?.[0]?.stop || null;
+    const collegeId = bus.collegeId || driver.collegeId || route?.collegeId?._id || route?.collegeId || null;
 
     const trip = new Trip({
       collegeId,
@@ -87,7 +93,7 @@ exports.startTrip = async (req, res) => {
         ? {
             stopId: firstStop._id,
             name: firstStop.name,
-            etaMinutes: route.stops[0]?.scheduledTimeOffsetMinutes || 5,
+            etaMinutes: seq.stops[0]?.scheduledTimeOffsetMinutes || 5,
             distanceMeters: 1000,
           }
         : { name: 'Starting Point', etaMinutes: 5, distanceMeters: 0 },
@@ -153,7 +159,10 @@ exports.updateTripLocation = async (req, res) => {
 
     const trip = await Trip.findById(tripId).populate({
       path: 'route',
-      populate: { path: 'stops.stop' },
+      populate: [
+        { path: 'stops.stop' },
+        { path: 'collegeId', select: 'collegeName code latitude longitude' },
+      ],
     });
 
     if (!trip || !['in_progress', 'delayed'].includes(trip.status)) {
@@ -193,28 +202,20 @@ exports.updateTripLocation = async (req, res) => {
     });
 
     let upcomingStops = [];
+    let progress = null;
     if (trip.route && trip.route.stops && trip.route.stops.length > 0) {
-      const sortedStops = trip.route.stops.slice().sort((a, b) => a.order - b.order);
-      const isReturn = trip.tripType === 'evening_drop';
-      const nextStopInfo = determineNextStop(
-        Number(latitude),
-        Number(longitude),
-        sortedStops,
-        Number(speed),
-        isReturn && trip.route.returnLegDistances?.length
-          ? trip.route.returnLegDistances
-          : trip.route.legDistances || [],
-        isReturn && trip.route.returnLegDurations?.length
-          ? trip.route.returnLegDurations
-          : trip.route.legDurations || [],
-        {
-          direction: isReturn ? 'return' : 'onward',
-          roadGeometry:
-            isReturn && trip.route.returnRoadGeometry?.length
-              ? trip.route.returnRoadGeometry
-              : trip.route.roadGeometry || [],
-        }
-      );
+      progress = computeLiveTripProgress({
+        route: trip.route.toObject ? trip.route.toObject() : trip.route,
+        trip,
+        latitude: Number(latitude),
+        longitude: Number(longitude),
+        speed: Number(speed),
+        heading: Number(heading),
+        updatedAt: timestamp,
+        now: timestamp,
+      });
+
+      const nextStopInfo = progress.nextStopInfo;
       if (nextStopInfo) {
         trip.nextStop = {
           stopId: nextStopInfo.stopId,
@@ -223,7 +224,7 @@ exports.updateTripLocation = async (req, res) => {
           distanceMeters: nextStopInfo.distanceMeters,
         };
         trip.currentStopIndex = nextStopInfo.order;
-        upcomingStops = nextStopInfo.upcomingStops || [];
+        upcomingStops = progress.upcomingStops || [];
 
         if (nextStopInfo.isApproaching && socketIO) {
           socketIO.to(`bus_${trip.bus}`).emit('bus_approaching_stop', {
@@ -262,6 +263,9 @@ exports.updateTripLocation = async (req, res) => {
       currentStopIndex: trip.currentStopIndex,
       nextStop: trip.nextStop,
       upcomingStops,
+      gpsStatus: progress?.gpsStatus || 'live',
+      etaReliable: progress?.etaReliable !== false,
+      smoothedSpeedKmh: progress?.smoothedSpeedKmh || null,
       delayMinutes: trip.delayMinutes,
       status: trip.status,
       timestamp,

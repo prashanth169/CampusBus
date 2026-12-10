@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { driverAPI, busAPI, collegeAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import SearchableSelect from '../../components/SearchableSelect';
+import { smartFuzzyFilter } from '../../utils/fuzzySearch';
 import {
   ShieldCheck,
   Plus,
@@ -176,26 +177,23 @@ export default function DriverManagement() {
 
   const pendingCount = requests.filter((r) => r.status === 'PENDING').length;
 
-  const filteredDrivers = drivers.filter((d) => {
-    const q = search.toLowerCase();
-    return (
-      d.licenseNumber?.toLowerCase().includes(q) ||
-      d.user?.fullName?.toLowerCase().includes(q) ||
-      d.user?.email?.toLowerCase().includes(q)
-    );
-  });
+  const filteredDrivers = smartFuzzyFilter(drivers, search, [
+    { name: 'licenseNumber', weight: 2 },
+    { name: 'user.fullName', weight: 2 },
+    { name: 'user.email', weight: 1.5 },
+    { name: 'assignedBus.busNumber', weight: 1.5 },
+  ]);
 
-  const filteredRequests = requests.filter((r) => {
-    if (requestStatusFilter && r.status !== requestStatusFilter) return false;
-    if (!search.trim()) return true;
-    const q = search.toLowerCase();
-    return (
-      r.fullName?.toLowerCase().includes(q) ||
-      r.email?.toLowerCase().includes(q) ||
-      r.licenseNumber?.toLowerCase().includes(q) ||
-      r.collegeId?.collegeName?.toLowerCase().includes(q)
-    );
-  });
+  const filteredRequests = smartFuzzyFilter(
+    requests.filter((r) => !requestStatusFilter || r.status === requestStatusFilter),
+    search,
+    [
+      { name: 'fullName', weight: 2 },
+      { name: 'email', weight: 1.5 },
+      { name: 'licenseNumber', weight: 2 },
+      { name: 'collegeId.collegeName', weight: 1.2 },
+    ]
+  );
 
   return (
     <div className="space-y-6">

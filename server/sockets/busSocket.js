@@ -4,7 +4,8 @@ const Bus = require('../models/Bus');
 const Trip = require('../models/Trip');
 const Driver = require('../models/Driver');
 const BusLocation = require('../models/BusLocation');
-const { determineNextStop, headingToDirection } = require('../services/geoService');
+const { headingToDirection } = require('../services/geoService');
+const { computeLiveTripProgress } = require('../services/tripProgressHelper');
 
 module.exports = function initializeSockets(io) {
   io.use((socket, next) => {
@@ -101,7 +102,10 @@ module.exports = function initializeSockets(io) {
 
         const trip = await Trip.findById(tripId).populate({
           path: 'route',
-          populate: { path: 'stops.stop' },
+          populate: [
+            { path: 'stops.stop' },
+            { path: 'collegeId', select: 'collegeName code latitude longitude' },
+          ],
         });
 
         if (!trip || !['in_progress', 'delayed'].includes(trip.status)) return;
@@ -131,29 +135,20 @@ module.exports = function initializeSockets(io) {
 
         let nextStop = null;
         let upcomingStops = [];
+        let progress = null;
 
         if (trip.route?.stops?.length > 0) {
-          const sortedStops = trip.route.stops.slice().sort((a, b) => a.order - b.order);
-          const isReturn = trip.tripType === 'evening_drop';
-          const nextStopInfo = determineNextStop(
-            Number(latitude),
-            Number(longitude),
-            sortedStops,
-            Number(speed),
-            isReturn && trip.route.returnLegDistances?.length
-              ? trip.route.returnLegDistances
-              : trip.route.legDistances || [],
-            isReturn && trip.route.returnLegDurations?.length
-              ? trip.route.returnLegDurations
-              : trip.route.legDurations || [],
-            {
-              direction: isReturn ? 'return' : 'onward',
-              roadGeometry:
-                isReturn && trip.route.returnRoadGeometry?.length
-                  ? trip.route.returnRoadGeometry
-                  : trip.route.roadGeometry || [],
-            }
-          );
+          progress = computeLiveTripProgress({
+            route: trip.route.toObject ? trip.route.toObject() : trip.route,
+            trip,
+            latitude: Number(latitude),
+            longitude: Number(longitude),
+            speed: Number(speed),
+            heading: Number(heading),
+            updatedAt: timestamp,
+            now: timestamp,
+          });
+          const nextStopInfo = progress.nextStopInfo;
           if (nextStopInfo) {
             trip.nextStop = {
               stopId: nextStopInfo.stopId,
@@ -163,7 +158,7 @@ module.exports = function initializeSockets(io) {
             };
             trip.currentStopIndex = nextStopInfo.order;
             nextStop = trip.nextStop;
-            upcomingStops = nextStopInfo.upcomingStops || [];
+            upcomingStops = progress.upcomingStops || [];
 
             if (nextStopInfo.isApproaching) {
               io.to(`bus_${trip.bus}`).emit('bus_approaching_stop', {
@@ -212,6 +207,9 @@ module.exports = function initializeSockets(io) {
           currentStopIndex: trip.currentStopIndex,
           nextStop,
           upcomingStops,
+          gpsStatus: progress?.gpsStatus || 'live',
+          etaReliable: progress?.etaReliable !== false,
+          smoothedSpeedKmh: progress?.smoothedSpeedKmh || null,
           delayMinutes: trip.delayMinutes,
           status: trip.status,
           timestamp,

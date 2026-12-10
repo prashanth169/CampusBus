@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { busAPI, driverAPI, routeAPI, collegeAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import SearchableSelect from '../../components/SearchableSelect';
+import { smartFuzzyFilter } from '../../utils/fuzzySearch';
 import { Bus, Plus, Search, Edit2, Trash2, Navigation, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
@@ -112,15 +113,13 @@ export default function BusManagement() {
     }
   };
 
-  const filtered = buses.filter((b) => {
-    const q = search.toLowerCase();
-    return (
-      b.busNumber?.toLowerCase().includes(q) ||
-      b.registrationNumber?.toLowerCase().includes(q) ||
-      b.model?.toLowerCase().includes(q) ||
-      b.collegeId?.collegeName?.toLowerCase().includes(q)
-    );
-  });
+  const filtered = smartFuzzyFilter(buses, search, [
+    { name: 'busNumber', weight: 2.2 },
+    { name: 'registrationNumber', weight: 2 },
+    { name: 'model', weight: 1 },
+    { name: 'collegeId.collegeName', weight: 1.2 },
+    { name: 'assignedRoute.name', weight: 1.5 },
+  ]);
 
   return (
     <div className="space-y-6">

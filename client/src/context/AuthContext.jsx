@@ -94,6 +94,14 @@ export const AuthProvider = ({ children }) => {
     return res.data;
   };
 
+  const completeGoogleStudent = async (payload) => {
+    const res = await authAPI.completeGoogleStudent(payload);
+    if (res.data.success && res.data.token) {
+      applySession(res.data.token, res.data.user, res.data.profile);
+    }
+    return res.data;
+  };
+
   const verifyOtpLogin = async (email, otp) => {
     const res = await authAPI.verifyOtp({ email, otp });
     if (res.data.success && res.data.token) {
@@ -136,6 +144,7 @@ export const AuthProvider = ({ children }) => {
         setUnreadCount,
         login,
         googleLogin,
+        completeGoogleStudent,
         verifyOtpLogin,
         applySession,
         logout,

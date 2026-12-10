@@ -3,6 +3,7 @@ import { driverAPI, tripAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import UniversalMap from '../../components/UniversalMap';
 import LoadingSpinner from '../../components/LoadingSpinner';
+import { getOrderedRouteSequence, getDefaultTravelDirection } from '../../utils/routeSequence';
 import {
   Radio,
   Play,
@@ -263,7 +264,13 @@ export default function LiveLocationSharing() {
   const activeTrip = data?.activeTrip;
   const bus = data?.bus;
   const route = data?.route;
-  const stops = route?.stops || [];
+  const effectiveDirection = activeTrip
+    ? getDefaultTravelDirection(activeTrip)
+    : tripType === 'evening_drop'
+    ? 'college_to_stops'
+    : 'stops_to_college';
+  const orderedRoute = getOrderedRouteSequence(route, effectiveDirection, data?.college);
+  const stops = orderedRoute.stops;
 
   return (
     <div className="space-y-4">
@@ -472,12 +479,13 @@ export default function LiveLocationSharing() {
       <UniversalMap
         busLocation={activeTrip && currentCoords ? currentCoords : null}
         stops={stops}
-        roadGeometry={route?.roadGeometry || []}
+        roadGeometry={orderedRoute.roadGeometry || []}
         routeColor={route?.color || '#2563EB'}
         routingStatus={route?.routingStatus || 'ok'}
         routingError={route?.routingError || ''}
         busNumber={bus?.busNumber || 'VCE'}
         nextStopName={activeTrip ? nextStopLive?.name || activeTrip?.nextStop?.name : ''}
+        contextKey={`${bus?._id || 'drv'}:${effectiveDirection}`}
         height="440px"
       />
 

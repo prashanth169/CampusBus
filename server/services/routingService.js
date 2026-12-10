@@ -396,6 +396,8 @@ async function calculateRoadRoute(waypoints = [], options = {}) {
         origin,
         destination,
         mode: 'driving',
+        departure_time: 'now',
+        traffic_model: 'best_guess',
         key: process.env.GOOGLE_MAPS_API_KEY,
         optimize: false,
       };
@@ -412,7 +414,9 @@ async function calculateRoadRoute(waypoints = [], options = {}) {
         const route = resp.data.routes[0];
         const legs = route.legs || [];
         const legDistances = legs.map((l) => l.distance?.value || 0);
-        const legDurations = legs.map((l) => Math.max(1, Math.round((l.duration?.value || 60) / 60)));
+        const legDurations = legs.map((l) =>
+          Math.max(1, Math.round((l.duration_in_traffic?.value || l.duration?.value || 60) / 60))
+        );
         const roadGeometry = [];
 
         for (const leg of legs) {
@@ -677,8 +681,124 @@ async function reverseGeocodeCoordinates(lat, lng) {
   return null;
 }
 
+/**
+ * Calculate real street-network distance, duration, and path geometry between
+ * student's GPS position and their bus stop for Walking, Bike, or Car.
+ */
+async function calculateStudentTravelEta({ originLat, originLng, destLat, destLng, mode = 'walking' }) {
+  const normalizedMode = ['walking', 'bike', 'car'].includes(mode) ? mode : 'walking';
+  const googleMode =
+    normalizedMode === 'bike' ? 'bicycling' : normalizedMode === 'car' ? 'driving' : 'walking';
+  const googleMapsUrl = `https://www.google.com/maps/dir/?api=1&origin=${originLat},${originLng}&destination=${destLat},${destLng}&travelmode=${googleMode}`;
+
+  if (
+    !Number.isFinite(Number(originLat)) ||
+    !Number.isFinite(Number(originLng)) ||
+    !Number.isFinite(Number(destLat)) ||
+    !Number.isFinite(Number(destLng))
+  ) {
+    return { success: false, error: 'Valid origin and destination coordinates are required.', googleMapsUrl };
+  }
+
+  // Try Google Maps Directions API first if configured (includes live traffic for driving)
+  if (isGoogleMapsConfigured()) {
+    try {
+      const gParams = {
+        origin: `${originLat},${originLng}`,
+        destination: `${destLat},${destLng}`,
+        mode: googleMode,
+        key: process.env.GOOGLE_MAPS_API_KEY,
+      };
+      if (googleMode === 'driving') {
+        gParams.departure_time = 'now';
+        gParams.traffic_model = 'best_guess';
+      }
+
+      const resp = await axios.get('https://maps.googleapis.com/maps/api/directions/json', {
+        params: gParams,
+        timeout: 9000,
+      });
+
+      if (resp.data.status === 'OK' && resp.data.routes?.length > 0) {
+        const leg = resp.data.routes[0].legs?.[0];
+        const durationSec = leg?.duration_in_traffic?.value || leg?.duration?.value;
+        const distanceMeters = leg?.distance?.value;
+        const geometry = [];
+        for (const step of leg?.steps || []) {
+          if (step.polyline?.points) {
+            geometry.push(...decodeGooglePolyline(step.polyline.points));
+          }
+        }
+
+        if (Number.isFinite(distanceMeters) && Number.isFinite(durationSec)) {
+          return {
+            success: true,
+            mode: normalizedMode,
+            provider: 'google_directions',
+            trafficAware: Boolean(leg?.duration_in_traffic?.value),
+            distanceMeters: Math.round(distanceMeters),
+            durationSeconds: Math.round(durationSec),
+            durationMinutes: Math.max(1, Math.round(durationSec / 60)),
+            geometry,
+            googleMapsUrl,
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('[RoutingService] Google travel mode routing unavailable:', err.message);
+    }
+  }
+
+  // FOSSGIS OSRM dedicated per-mode graphs (routed-foot, routed-bike, routed-car)
+  const osrmEndpoints =
+    normalizedMode === 'walking'
+      ? [`https://routing.openstreetmap.de/routed-foot/route/v1/driving/${originLng},${originLat};${destLng},${destLat}`]
+      : normalizedMode === 'bike'
+      ? [`https://routing.openstreetmap.de/routed-bike/route/v1/driving/${originLng},${originLat};${destLng},${destLat}`]
+      : [
+          `https://routing.openstreetmap.de/routed-car/route/v1/driving/${originLng},${originLat};${destLng},${destLat}`,
+          `https://router.project-osrm.org/route/v1/driving/${originLng},${originLat};${destLng},${destLat}`,
+        ];
+
+  for (const endpoint of osrmEndpoints) {
+    try {
+      const resp = await axios.get(endpoint, {
+        params: { overview: 'full', geometries: 'geojson' },
+        timeout: 9000,
+      });
+      if (resp.data?.code === 'Ok' && resp.data.routes?.length > 0) {
+        const route = resp.data.routes[0];
+        const distanceMeters = Math.round(route.distance || 0);
+        const durationSeconds = Math.max(1, Math.round(route.duration || 60));
+        const geometry = (route.geometry?.coordinates || []).map(([lng, lat]) => [lat, lng]);
+        return {
+          success: true,
+          mode: normalizedMode,
+          provider: endpoint.includes('openstreetmap.de') ? `osrm_${normalizedMode}` : 'osrm_driving',
+          trafficAware: false,
+          distanceMeters,
+          durationSeconds,
+          durationMinutes: Math.max(1, Math.round(durationSeconds / 60)),
+          geometry,
+          googleMapsUrl,
+        };
+      }
+    } catch (err) {
+      console.warn(`[RoutingService] Mode ${normalizedMode} endpoint error:`, err.message);
+    }
+  }
+
+  return {
+    success: false,
+    mode: normalizedMode,
+    error: 'Street routing service is temporarily unavailable for the selected travel mode.',
+    googleMapsUrl,
+  };
+}
+
 module.exports = {
   calculateRoadRoute,
+  calculateStudentTravelEta,
   alignStopsToMainRoadAndDirections,
   snapCoordinateToRoad,
   calculateBearingDeg,

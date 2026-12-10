@@ -1,6 +1,7 @@
 import React, { useState, useRef, useMemo } from 'react';
 import { ChevronDown, Search, Check, X } from 'lucide-react';
 import useClickOutside from '../hooks/useClickOutside';
+import { smartFuzzyFilter } from '../utils/fuzzySearch';
 
 /**
  * Reusable searchable dropdown component for Colleges, Buses, Routes, and Stops.
@@ -33,14 +34,14 @@ export default function SearchableSelect({
   );
 
   const filteredOptions = useMemo(() => {
-    const term = search.trim().toLowerCase();
+    const term = search.trim();
     if (!term) return options;
-    return options.filter((opt) => {
-      const label = String(getOptionLabel(opt) || '').toLowerCase();
-      const sub = String(getOptionSubLabel(opt) || '').toLowerCase();
-      const code = String(opt.code || '').toLowerCase();
-      return label.includes(term) || sub.includes(term) || code.includes(term);
-    });
+    return smartFuzzyFilter(options, term, [
+      { name: 'label', weight: 2, getFn: (opt) => getOptionLabel(opt) },
+      { name: 'subLabel', weight: 1.2, getFn: (opt) => getOptionSubLabel(opt) },
+      { name: 'code', weight: 1.5, getFn: (opt) => opt.code || '' },
+      { name: 'city', weight: 1, getFn: (opt) => opt.city || '' },
+    ]);
   }, [options, search, getOptionLabel, getOptionSubLabel]);
 
   const handleSelect = (val) => {

@@ -104,6 +104,30 @@ async function inferCollegeFromEmail(email) {
   return null;
 }
 
+const issueGoogleRegistrationToken = (payload) => {
+  return jwt.sign(
+    {
+      purpose: 'google_registration',
+      sub: payload.sub,
+      email: String(payload.email || '').toLowerCase().trim(),
+      name: payload.name || '',
+      avatar: payload.picture || '',
+    },
+    JWT_SECRET,
+    { expiresIn: '20m' }
+  );
+};
+
+const verifyGoogleRegistrationToken = (regToken) => {
+  const decoded = jwt.verify(regToken, JWT_SECRET);
+  if (!decoded || decoded.purpose !== 'google_registration' || !decoded.email || !decoded.sub) {
+    throw new Error('Invalid or expired Google verification session. Please sign in with Google again.');
+  }
+  return decoded;
+};
+
+exports.verifyGoogleRegistrationToken = verifyGoogleRegistrationToken;
+
 const generateToken = (user) => {
   return jwt.sign(
     {
@@ -646,80 +670,36 @@ exports.googleAuth = async (req, res) => {
       });
     }
 
-    // New user registration via Google
-    if (role === 'admin') {
+    // New user registration via Google: do NOT auto-create user in DB until full registration form is submitted
+    const requestedRole = role === 'driver' ? 'driver' : role === 'admin' ? 'admin' : 'student';
+
+    if (requestedRole === 'admin') {
       return res.status(403).json({
         success: false,
         message: 'Administrator accounts cannot be self-registered. Please contact your system administrator.',
       });
     }
 
-    if (role === 'driver') {
-      return res.status(403).json({
-        success: false,
-        message: 'No approved driver account found for this email. Please submit a Driver Registration request for administrator approval.',
-      });
-    }
+    const inferredCollege =
+      requestedRole === 'student' ? await inferCollegeFromEmail(normalizedEmail) : null;
+    const googleRegistrationToken = issueGoogleRegistrationToken(payload);
 
-    let targetCollegeId = collegeId || null;
-    if (!targetCollegeId) {
-      const inferredCollege = await inferCollegeFromEmail(normalizedEmail);
-      if (inferredCollege) {
-        targetCollegeId = inferredCollege._id;
-      }
-    }
-
-    if (!targetCollegeId) {
-      return res.status(200).json({
-        success: true,
-        needsCollegeSelection: true,
-        googleProfile: {
-          email: normalizedEmail,
-          fullName: payload.name || normalizedEmail.split('@')[0],
-          avatar: payload.picture || '',
-        },
-        message: 'Please select your college to complete student registration.',
-      });
-    }
-
-    const college = await College.findOne({ _id: targetCollegeId, status: 'approved', isActive: { $ne: false } });
-    if (!college) {
-      return res.status(400).json({
-        success: false,
-        message: 'Selected college is invalid or inactive.',
-      });
-    }
-
-    user = new User({
-      fullName: payload.name || normalizedEmail.split('@')[0],
-      email: normalizedEmail,
-      googleId: payload.sub,
-      authProvider: 'google',
-      role: 'student',
-      collegeId: college._id,
-      collegeName: college.collegeName,
-      avatar: payload.picture || '',
-      emailVerified: true,
-      approvalStatus: 'approved',
-      isActive: true,
-      lastLogin: new Date(),
-    });
-    await user.save();
-
-    await Student.create({
-      user: user._id,
-      collegeId: college._id,
-    });
-
-    const token = generateToken(user);
-    const profile = await fetchUserProfile(user);
-
-    return res.status(201).json({
+    return res.status(200).json({
       success: true,
-      message: 'Student account registered and signed in with Google.',
-      token,
-      user: formatUserResponse(user),
-      profile,
+      isNewUser: true,
+      registrationRequired: true,
+      role: requestedRole,
+      googleRegistrationToken,
+      inferredCollegeId: inferredCollege?._id || null,
+      googleProfile: {
+        email: normalizedEmail,
+        fullName: payload.name || '',
+        avatar: payload.picture || '',
+      },
+      message:
+        requestedRole === 'driver'
+          ? 'Google account verified. Complete all required driver and licence details to submit your access request.'
+          : 'Google account verified. Please complete all required student registration details to create your account.',
     });
   } catch (error) {
     console.error('Google Auth error:', error);
@@ -727,6 +707,154 @@ exports.googleAuth = async (req, res) => {
       success: false,
       message: 'Google authentication failed. Please try again.',
     });
+  }
+};
+
+/**
+ * Complete Google Student Registration after verifying all mandatory student details
+ * POST /api/auth/google/complete-student
+ */
+exports.completeGoogleStudentRegistration = async (req, res) => {
+  try {
+    const {
+      googleRegistrationToken,
+      credential,
+      accessToken,
+      code,
+      redirectUri,
+      fullName,
+      mobileNumber,
+      collegeId,
+      rollNumber,
+      department,
+      year,
+    } = req.body;
+
+    let googleInfo = null;
+    if (googleRegistrationToken) {
+      try {
+        const decoded = verifyGoogleRegistrationToken(googleRegistrationToken);
+        googleInfo = {
+          sub: decoded.sub,
+          email: decoded.email,
+          name: decoded.name,
+          picture: decoded.avatar,
+        };
+      } catch (err) {
+        return res.status(401).json({
+          success: false,
+          message: err.message || 'Google verification expired. Please click Continue with Google again.',
+        });
+      }
+    } else if (credential || accessToken || code) {
+      try {
+        googleInfo = await verifyGoogleTokenPayload({ credential, accessToken, code, redirectUri });
+      } catch (err) {
+        return res.status(401).json({ success: false, message: 'Google token verification failed.' });
+      }
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Google authentication token is required. Please sign in with Google first.',
+      });
+    }
+
+    if (!googleInfo?.email || !googleInfo?.sub) {
+      return res.status(400).json({ success: false, message: 'Verified Google email is required.' });
+    }
+
+    if (!fullName || !fullName.trim()) {
+      return res.status(400).json({ success: false, message: 'Full name is required.' });
+    }
+    if (!validateMobile(mobileNumber)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid 10-digit mobile number.' });
+    }
+    if (!collegeId) {
+      return res.status(400).json({ success: false, message: 'Please select your college.' });
+    }
+
+    const college = await College.findOne({ _id: collegeId, status: 'approved', isActive: { $ne: false } });
+    if (!college) {
+      return res.status(400).json({ success: false, message: 'Selected college is invalid or inactive.' });
+    }
+
+    const normalizedEmail = googleInfo.email.toLowerCase().trim();
+    const cleanedMobile = mobileNumber.trim();
+
+    const existingUser = await User.findOne({
+      $or: [{ email: normalizedEmail }, { googleId: googleInfo.sub }],
+    });
+    if (existingUser) {
+      return res.status(409).json({
+        success: false,
+        message: 'An account with this Google account already exists. Please sign in instead.',
+      });
+    }
+
+    const mobileConflict = await User.findOne({ mobileNumber: cleanedMobile });
+    if (mobileConflict) {
+      return res.status(409).json({
+        success: false,
+        message: 'This mobile number is already registered with another account.',
+      });
+    }
+
+    if (rollNumber && rollNumber.trim()) {
+      const dupRoll = await Student.findOne({ rollNumber: rollNumber.toUpperCase().trim() });
+      if (dupRoll) {
+        return res.status(409).json({
+          success: false,
+          message: 'A student with this roll number is already registered.',
+        });
+      }
+    }
+
+    const user = new User({
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+      mobileNumber: cleanedMobile,
+      googleId: googleInfo.sub,
+      authProvider: 'google',
+      role: 'student',
+      collegeId: college._id,
+      collegeName: college.collegeName,
+      avatar: googleInfo.picture || '',
+      emailVerified: true,
+      approvalStatus: 'approved',
+      isActive: true,
+      lastLogin: new Date(),
+    });
+    await user.save();
+
+    const student = new Student({
+      user: user._id,
+      collegeId: college._id,
+      department: department?.trim() || 'General',
+      year: year?.trim() || '1st Year',
+    });
+    if (rollNumber && rollNumber.trim()) {
+      student.rollNumber = rollNumber.toUpperCase().trim();
+    }
+    await student.save();
+
+    const token = generateToken(user);
+    const profile = await fetchUserProfile(user);
+
+    return res.status(201).json({
+      success: true,
+      message: 'Student account registered successfully with Google.',
+      token,
+      user: formatUserResponse(user),
+      profile,
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: 'A student account with these details already exists.',
+      });
+    }
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 

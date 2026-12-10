@@ -8,159 +8,175 @@ const College = require('../models/College');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 const { sendEmail } = require('../services/emailService');
 const { createAndSendNotification } = require('../services/notificationService');
+const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
 const { validateEmail, validateMobile, validatePasswordStrength } = require('../utils/validators');
+const { verifyGoogleRegistrationToken } = require('./authController');
 
-/**
- * Public Driver Registration & College Access Request
- * POST /api/drivers/register
- */
-exports.registerDriverRequest = async (req, res) => {
-  try {
-    const {
-      fullName,
-      email,
-      mobileNumber,
-      licenseNumber,
-      licenseDetails,
-      licenseExpiry,
-      address,
-      collegeId,
-      experienceYears,
-      emergencyContact,
-      additionalDetails,
-      password,
-      confirmPassword,
-    } = req.body;
+async function handleCreateDriverRequest({ body, verifiedGoogle = null }) {
+  const {
+    fullName,
+    email,
+    mobileNumber,
+    licenseNumber,
+    licenseDetails,
+    licenseExpiry,
+    address,
+    collegeId,
+    experienceYears,
+    emergencyContact,
+    additionalDetails,
+    password,
+    confirmPassword,
+  } = body;
 
-    if (!fullName || !fullName.trim()) {
-      return res.status(400).json({ success: false, message: 'Full name is required.' });
-    }
-    if (!validateEmail(email)) {
-      return res.status(400).json({ success: false, message: 'Valid email address is required.' });
-    }
-    if (!validateMobile(mobileNumber)) {
-      return res.status(400).json({ success: false, message: 'Valid mobile number is required.' });
-    }
-    if (!licenseNumber || !licenseNumber.trim()) {
-      return res.status(400).json({ success: false, message: 'Driving licence number is required.' });
-    }
-    if (!licenseDetails || !licenseDetails.trim()) {
-      return res.status(400).json({ success: false, message: 'Driving licence details are required.' });
-    }
-    if (!address || !address.trim()) {
-      return res.status(400).json({ success: false, message: 'Residential address is required.' });
-    }
-    if (!collegeId) {
-      return res.status(400).json({ success: false, message: 'Please select the college you are requesting access to.' });
-    }
+  const effectiveEmail = verifiedGoogle ? verifiedGoogle.email : email;
+
+  if (!fullName || !fullName.trim()) {
+    return { status: 400, payload: { success: false, message: 'Full name is required.' } };
+  }
+  if (!validateEmail(effectiveEmail)) {
+    return { status: 400, payload: { success: false, message: 'Valid email address is required.' } };
+  }
+  if (!validateMobile(mobileNumber)) {
+    return { status: 400, payload: { success: false, message: 'Valid 10-digit mobile number is required.' } };
+  }
+  if (!licenseNumber || !licenseNumber.trim()) {
+    return { status: 400, payload: { success: false, message: 'Driving licence number is required.' } };
+  }
+  if (!licenseDetails || !licenseDetails.trim()) {
+    return { status: 400, payload: { success: false, message: 'Driving licence details are required.' } };
+  }
+  if (!address || !address.trim()) {
+    return { status: 400, payload: { success: false, message: 'Residential address is required.' } };
+  }
+  if (!collegeId) {
+    return {
+      status: 400,
+      payload: { success: false, message: 'Please select the college you are requesting access to.' },
+    };
+  }
+
+  if (!verifiedGoogle) {
     if (!password || !confirmPassword) {
-      return res.status(400).json({ success: false, message: 'Password and confirm password are required.' });
+      return {
+        status: 400,
+        payload: { success: false, message: 'Password and confirm password are required.' },
+      };
     }
     if (password !== confirmPassword) {
-      return res.status(400).json({ success: false, message: 'Password and confirm password do not match.' });
+      return {
+        status: 400,
+        payload: { success: false, message: 'Password and confirm password do not match.' },
+      };
     }
-
     const strength = validatePasswordStrength(password);
     if (!strength.valid) {
-      return res.status(400).json({ success: false, message: strength.message });
+      return { status: 400, payload: { success: false, message: strength.message } };
     }
+  }
 
-    const college = await College.findOne({ _id: collegeId, status: 'approved', isActive: { $ne: false } });
-    if (!college) {
-      return res.status(400).json({ success: false, message: 'Selected college is invalid or inactive.' });
-    }
+  const college = await College.findOne({ _id: collegeId, status: 'approved', isActive: { $ne: false } });
+  if (!college) {
+    return { status: 400, payload: { success: false, message: 'Selected college is invalid or inactive.' } };
+  }
 
-    const normalizedEmail = email.toLowerCase().trim();
-    const cleanedMobile = mobileNumber.trim();
-    const normalizedLicense = licenseNumber.toUpperCase().trim();
+  const normalizedEmail = effectiveEmail.toLowerCase().trim();
+  const cleanedMobile = mobileNumber.trim();
+  const normalizedLicense = licenseNumber.toUpperCase().trim();
 
-    const existingUser = await User.findOne({ email: normalizedEmail });
-    if (existingUser) {
-      return res.status(409).json({
-        success: false,
-        message: 'An account with this email already exists.',
-      });
-    }
+  const existingUser = await User.findOne(
+    verifiedGoogle
+      ? { $or: [{ email: normalizedEmail }, { googleId: verifiedGoogle.sub }] }
+      : { email: normalizedEmail }
+  );
+  if (existingUser) {
+    return { status: 409, payload: { success: false, message: 'An account with this email already exists.' } };
+  }
 
-    const mobileConflict = await User.findOne({ mobileNumber: cleanedMobile });
-    if (mobileConflict) {
-      return res.status(409).json({
-        success: false,
-        message: 'This mobile number is already registered.',
-      });
-    }
+  const mobileConflict = await User.findOne({ mobileNumber: cleanedMobile });
+  if (mobileConflict) {
+    return {
+      status: 409,
+      payload: { success: false, message: 'This mobile number is already registered.' },
+    };
+  }
 
-    const existingLicense = await Driver.findOne({ licenseNumber: normalizedLicense });
-    const existingPendingLicense = await DriverAccessRequest.findOne({
-      licenseNumber: normalizedLicense,
-      status: { $in: ['PENDING', 'APPROVED'] },
-    });
-    if (existingLicense || existingPendingLicense) {
-      return res.status(409).json({
+  const existingLicense = await Driver.findOne({ licenseNumber: normalizedLicense });
+  const existingPendingLicense = await DriverAccessRequest.findOne({
+    licenseNumber: normalizedLicense,
+    status: { $in: ['PENDING', 'APPROVED'] },
+  });
+  if (existingLicense || existingPendingLicense) {
+    return {
+      status: 409,
+      payload: {
         success: false,
         message: 'A driver or pending request with this driving licence number already exists.',
-      });
-    }
+      },
+    };
+  }
 
-    const user = new User({
-      fullName: fullName.trim(),
-      email: normalizedEmail,
-      mobileNumber: cleanedMobile,
-      password,
-      role: 'driver',
+  const user = new User({
+    fullName: fullName.trim(),
+    email: normalizedEmail,
+    mobileNumber: cleanedMobile,
+    ...(verifiedGoogle
+      ? { googleId: verifiedGoogle.sub, avatar: verifiedGoogle.avatar || '', authProvider: 'google' }
+      : { password, authProvider: 'local' }),
+    role: 'driver',
+    collegeId: college._id,
+    collegeName: college.collegeName,
+    emailVerified: true,
+    approvalStatus: 'pending',
+    isActive: false,
+  });
+  await user.save();
+
+  const request = await DriverAccessRequest.create({
+    user: user._id,
+    collegeId: college._id,
+    fullName: fullName.trim(),
+    email: normalizedEmail,
+    mobileNumber: cleanedMobile,
+    licenseNumber: normalizedLicense,
+    licenseDetails: licenseDetails.trim(),
+    licenseExpiry: licenseExpiry ? new Date(licenseExpiry) : null,
+    address: address.trim(),
+    experienceYears: Number(experienceYears) || 1,
+    emergencyContact: (emergencyContact || '').trim(),
+    additionalDetails: (additionalDetails || '').trim(),
+    status: 'PENDING',
+  });
+
+  const collegeAdmins = await User.find({
+    collegeId: college._id,
+    role: 'admin',
+    isActive: true,
+  }).select('_id email fullName');
+
+  const adminIds = collegeAdmins.map((a) => a._id);
+  if (adminIds.length > 0) {
+    await createAndSendNotification({
       collegeId: college._id,
-      collegeName: college.collegeName,
-      emailVerified: true,
-      approvalStatus: 'pending',
-      isActive: false,
-      authProvider: 'local',
+      title: `New Driver Access Request: ${user.fullName}`,
+      message: `${user.fullName} (Licence: ${normalizedLicense}) has requested driver access for ${college.collegeName}. Please review in Driver Management.`,
+      type: 'driver_request',
+      priority: 'high',
+      targetRole: 'admin',
+      targetUsers: adminIds,
+      channels: { inApp: true, email: true, sms: false },
     });
-    await user.save();
-
-    const request = await DriverAccessRequest.create({
-      user: user._id,
-      collegeId: college._id,
-      fullName: fullName.trim(),
-      email: normalizedEmail,
-      mobileNumber: cleanedMobile,
-      licenseNumber: normalizedLicense,
-      licenseDetails: licenseDetails.trim(),
-      licenseExpiry: licenseExpiry ? new Date(licenseExpiry) : null,
-      address: address.trim(),
-      experienceYears: Number(experienceYears) || 1,
-      emergencyContact: (emergencyContact || '').trim(),
-      additionalDetails: (additionalDetails || '').trim(),
-      status: 'PENDING',
+  } else if (college.contactEmail) {
+    await sendEmail({
+      to: college.contactEmail,
+      subject: `New Driver Access Request - ${college.collegeName}`,
+      text: `${user.fullName} (${normalizedEmail}, Licence: ${normalizedLicense}) requested driver access for ${college.collegeName}.`,
     });
+  }
 
-    // Notify administrators of the selected college
-    const collegeAdmins = await User.find({
-      collegeId: college._id,
-      role: 'admin',
-      isActive: true,
-    }).select('_id email fullName');
-
-    const adminIds = collegeAdmins.map((a) => a._id);
-    if (adminIds.length > 0) {
-      await createAndSendNotification({
-        collegeId: college._id,
-        title: `New Driver Access Request: ${user.fullName}`,
-        message: `${user.fullName} (Licence: ${normalizedLicense}) has requested driver access for ${college.collegeName}. Please review in Driver Management.`,
-        type: 'driver_request',
-        priority: 'high',
-        targetRole: 'admin',
-        targetUsers: adminIds,
-        channels: { inApp: true, email: true, sms: false },
-      });
-    } else if (college.contactEmail) {
-      await sendEmail({
-        to: college.contactEmail,
-        subject: `New Driver Access Request - ${college.collegeName}`,
-        text: `${user.fullName} (${normalizedEmail}, Licence: ${normalizedLicense}) requested driver access for ${college.collegeName}.`,
-      });
-    }
-
-    return res.status(201).json({
+  return {
+    status: 201,
+    payload: {
       success: true,
       message: `Your driver registration request for ${college.collegeName} has been submitted and is pending administrator approval.`,
       request: {
@@ -168,7 +184,49 @@ exports.registerDriverRequest = async (req, res) => {
         status: request.status,
         collegeName: college.collegeName,
       },
-    });
+    },
+  };
+}
+
+/**
+ * Public Driver Registration & College Access Request
+ * POST /api/drivers/register
+ */
+exports.registerDriverRequest = async (req, res) => {
+  try {
+    const result = await handleCreateDriverRequest({ body: req.body });
+    return res.status(result.status).json(result.payload);
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Google-Authenticated Driver Registration & College Access Request
+ * POST /api/drivers/register/google
+ */
+exports.registerGoogleDriverRequest = async (req, res) => {
+  try {
+    const { googleRegistrationToken } = req.body;
+    if (!googleRegistrationToken) {
+      return res.status(400).json({
+        success: false,
+        message: 'Google authentication token is required. Please click Continue with Google first.',
+      });
+    }
+
+    let verifiedGoogle;
+    try {
+      verifiedGoogle = verifyGoogleRegistrationToken(googleRegistrationToken);
+    } catch (err) {
+      return res.status(401).json({
+        success: false,
+        message: err.message || 'Google verification expired. Please authenticate with Google again.',
+      });
+    }
+
+    const result = await handleCreateDriverRequest({ body: req.body, verifiedGoogle });
+    return res.status(result.status).json(result.payload);
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -389,15 +447,14 @@ exports.getAllDrivers = async (req, res) => {
       .populate('currentTrip')
       .sort({ createdAt: -1 });
 
-    if (search) {
-      const s = search.toLowerCase();
-      drivers = drivers.filter(
-        (d) =>
-          d.licenseNumber?.toLowerCase().includes(s) ||
-          d.user?.fullName?.toLowerCase().includes(s) ||
-          d.user?.email?.toLowerCase().includes(s) ||
-          d.user?.mobileNumber?.includes(s)
-      );
+    if (search && search.trim()) {
+      drivers = fuzzyFilterAndRank(drivers, search.trim(), (d) => [
+        d.licenseNumber,
+        d.user?.fullName,
+        d.user?.email,
+        d.user?.mobileNumber,
+        d.assignedBus?.busNumber,
+      ]);
     }
 
     return res.status(200).json({

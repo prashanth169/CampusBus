@@ -10,6 +10,7 @@ const {
   alignStopsToMainRoadAndDirections,
 } = require('../services/routingService');
 const { calculateDistanceMeters } = require('../services/geoService');
+const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 /**
@@ -23,16 +24,8 @@ exports.geocodeLocation = async (req, res) => {
       return res.status(200).json({ success: true, suggestions: [] });
     }
 
-    const existingStops = await Stop.find({
-      isActive: { $ne: false },
-      $or: [
-        { name: { $regex: q, $options: 'i' } },
-        { area: { $regex: q, $options: 'i' } },
-        { address: { $regex: q, $options: 'i' } },
-      ],
-    })
-      .limit(5)
-      .lean();
+    const allCandidateStops = await Stop.find({ isActive: { $ne: false } }).lean();
+    const existingStops = fuzzyFilterAndRank(allCandidateStops, q, (s) => [s.name, s.area, s.address]).slice(0, 6);
 
     const localSuggestions = existingStops.map((s) => ({
       placeId: `stop_${s._id}`,
@@ -110,13 +103,12 @@ exports.getAllStops = async (req, res) => {
       .lean();
 
     if (search && search.trim()) {
-      const q = search.trim().toLowerCase();
-      stops = stops.filter(
-        (s) =>
-          s.name?.toLowerCase().includes(q) ||
-          s.area?.toLowerCase().includes(q) ||
-          s.address?.toLowerCase().includes(q)
-      );
+      stops = fuzzyFilterAndRank(stops, search.trim(), (s) => [
+        s.name,
+        s.area,
+        s.address,
+        s.createdByCollege?.collegeName,
+      ]);
     }
 
     return res.status(200).json({

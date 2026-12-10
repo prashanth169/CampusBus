@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { authAPI, collegeAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
@@ -16,6 +16,7 @@ import {
   CheckCircle2,
   ArrowLeft,
   RefreshCw,
+  ShieldCheck,
 } from 'lucide-react';
 
 const PASSWORD_RULES = [
@@ -26,33 +27,45 @@ const PASSWORD_RULES = [
   { label: 'One special character (!@#$...)', test: (p) => /[^A-Za-z0-9]/.test(p) },
 ];
 
+function isValidEmail(val) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(val || '').trim());
+}
+
+function isValidMobile(val) {
+  const digits = String(val || '').replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 15;
+}
+
 export default function Register() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { verifyOtpLogin, googleLogin } = useAuth();
+  const { verifyOtpLogin, googleLogin, completeGoogleStudent } = useAuth();
 
   const initialVerifyEmail = location.state?.verifyEmail || '';
+  const initialGoogleOnboarding = location.state?.googleOnboarding || null;
 
-  const [step, setStep] = useState(initialVerifyEmail ? 'otp' : 'form'); // 'form' | 'otp' | 'google_college'
+  const [step, setStep] = useState(
+    initialGoogleOnboarding ? 'google_complete' : initialVerifyEmail ? 'otp' : 'form'
+  ); // 'form' | 'otp' | 'google_complete'
   const [colleges, setColleges] = useState([]);
   const [formData, setFormData] = useState({
-    fullName: '',
-    email: initialVerifyEmail,
+    fullName: initialGoogleOnboarding?.googleProfile?.fullName || '',
+    email: initialGoogleOnboarding?.googleProfile?.email || initialVerifyEmail || '',
     mobileNumber: '',
-    collegeId: '',
+    collegeId: initialGoogleOnboarding?.inferredCollegeId || '',
+    rollNumber: '',
+    department: 'General',
+    year: '1st Year',
     password: '',
     confirmPassword: '',
   });
 
+  const [googleOnboarding, setGoogleOnboarding] = useState(initialGoogleOnboarding);
   const [otp, setOtp] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [loading, setLoading] = useState(false);
-
-  // Google Sign-up College completion
-  const [pendingGoogleCredential, setPendingGoogleCredential] = useState(null);
-  const [googleProfile, setGoogleProfile] = useState(null);
 
   useEffect(() => {
     collegeAPI
@@ -71,17 +84,34 @@ export default function Register() {
     return () => clearInterval(timer);
   }, [cooldown]);
 
+  const isLocalFormValid = useMemo(() => {
+    return (
+      formData.fullName.trim().length >= 2 &&
+      isValidEmail(formData.email) &&
+      isValidMobile(formData.mobileNumber) &&
+      Boolean(formData.collegeId) &&
+      PASSWORD_RULES.every((r) => r.test(formData.password)) &&
+      formData.password === formData.confirmPassword
+    );
+  }, [formData]);
+
+  const isGoogleFormValid = useMemo(() => {
+    return (
+      Boolean(googleOnboarding?.googleRegistrationToken) &&
+      formData.fullName.trim().length >= 2 &&
+      isValidEmail(formData.email) &&
+      isValidMobile(formData.mobileNumber) &&
+      Boolean(formData.collegeId)
+    );
+  }, [googleOnboarding, formData]);
+
   const handleRegister = async (e) => {
     e.preventDefault();
     setError('');
     setSuccessMsg('');
 
-    if (!formData.collegeId) {
-      setError('Please select your college.');
-      return;
-    }
-    if (formData.password !== formData.confirmPassword) {
-      setError('Password and confirm password must match.');
+    if (!isLocalFormValid) {
+      setError('Please complete all required registration fields with valid details.');
       return;
     }
 
@@ -142,17 +172,22 @@ export default function Register() {
     const authPayload =
       typeof tokenPayload === 'string' ? { credential: tokenPayload } : tokenPayload || {};
     setError('');
+    setSuccessMsg('');
     setLoading(true);
     try {
       const res = await googleLogin({
         ...authPayload,
-        collegeId: formData.collegeId || undefined,
         role: 'student',
       });
-      if (res.needsCollegeSelection) {
-        setPendingGoogleCredential(authPayload);
-        setGoogleProfile(res.googleProfile);
-        setStep('google_college');
+      if (res.registrationRequired) {
+        setGoogleOnboarding(res);
+        setFormData((prev) => ({
+          ...prev,
+          fullName: prev.fullName || res.googleProfile?.fullName || '',
+          email: res.googleProfile?.email || '',
+          collegeId: prev.collegeId || res.inferredCollegeId || '',
+        }));
+        setStep('google_complete');
       } else if (res.success && res.user) {
         navigate('/student/dashboard');
       } else {
@@ -165,26 +200,28 @@ export default function Register() {
     }
   };
 
-  const handleCompleteGoogleCollege = async (e) => {
+  const handleCompleteGoogleRegistration = async (e) => {
     e.preventDefault();
-    if (!formData.collegeId) {
-      setError('Please select your college.');
+    if (!isGoogleFormValid) {
+      setError('Please complete all required student fields before creating your account.');
       return;
     }
     setError('');
     setLoading(true);
     try {
-      const authPayload =
-        typeof pendingGoogleCredential === 'string'
-          ? { credential: pendingGoogleCredential }
-          : pendingGoogleCredential || {};
-      const res = await googleLogin({
-        ...authPayload,
+      const res = await completeGoogleStudent({
+        googleRegistrationToken: googleOnboarding.googleRegistrationToken,
+        fullName: formData.fullName.trim(),
+        mobileNumber: formData.mobileNumber.trim(),
         collegeId: formData.collegeId,
-        role: 'student',
+        rollNumber: formData.rollNumber.trim() || undefined,
+        department: formData.department,
+        year: formData.year,
       });
       if (res.success && res.user) {
         navigate('/student/dashboard');
+      } else {
+        setError(res.message || 'Could not complete student registration.');
       }
     } catch (err) {
       setError(err.response?.data?.message || 'Could not complete registration.');
@@ -225,7 +262,7 @@ export default function Register() {
             <>
               <form onSubmit={handleRegister} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-semibold text-campus-dark mb-1">Full Name</label>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Full Name *</label>
                   <div className="relative">
                     <User className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                     <input
@@ -241,7 +278,7 @@ export default function Register() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-semibold text-campus-dark mb-1">Email Address</label>
+                    <label className="block text-xs font-semibold text-campus-dark mb-1">Email Address *</label>
                     <div className="relative">
                       <Mail className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                       <input
@@ -256,7 +293,7 @@ export default function Register() {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold text-campus-dark mb-1">Mobile Number</label>
+                    <label className="block text-xs font-semibold text-campus-dark mb-1">Mobile Number *</label>
                     <div className="relative">
                       <Phone className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                       <input
@@ -272,7 +309,7 @@ export default function Register() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-campus-dark mb-1">Select College</label>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Select College *</label>
                   <SearchableSelect
                     options={colleges}
                     value={formData.collegeId}
@@ -284,7 +321,7 @@ export default function Register() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-semibold text-campus-dark mb-1">Password</label>
+                    <label className="block text-xs font-semibold text-campus-dark mb-1">Password *</label>
                     <div className="relative">
                       <Lock className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                       <input
@@ -299,7 +336,7 @@ export default function Register() {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold text-campus-dark mb-1">Confirm Password</label>
+                    <label className="block text-xs font-semibold text-campus-dark mb-1">Confirm Password *</label>
                     <div className="relative">
                       <Lock className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                       <input
@@ -335,13 +372,13 @@ export default function Register() {
 
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="w-full py-2.5 px-4 rounded-xl bg-campus-navy hover:bg-campus-royal text-white font-semibold text-xs shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-70"
+                  disabled={loading || !isLocalFormValid}
+                  className="w-full py-2.5 px-4 rounded-xl bg-campus-navy hover:bg-campus-royal text-white font-semibold text-xs shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {loading ? (
                     <LoadingSpinner size="sm" color="white" inline label="Sending Verification OTP..." />
                   ) : (
-                    'Register & Send Email OTP'
+                    'Create Account & Send Email OTP'
                   )}
                 </button>
               </form>
@@ -375,7 +412,7 @@ export default function Register() {
                 </div>
                 <h2 className="text-sm font-bold text-campus-navy">Verify Your Email Address</h2>
                 <p className="text-xs text-campus-muted mt-1">
-                  Enter the 6-digit OTP sent to <strong>{formData.email}</strong>
+                  Enter the 6-digit OTP sent to <strong>{formData.email}</strong> (valid for 5 minutes)
                 </p>
               </div>
 
@@ -425,17 +462,68 @@ export default function Register() {
             </form>
           )}
 
-          {step === 'google_college' && (
-            <form onSubmit={handleCompleteGoogleCollege} className="space-y-4">
-              <div className="text-center pb-3 border-b border-campus-border">
-                <h2 className="text-sm font-bold text-campus-navy">Select Your College</h2>
-                <p className="text-xs text-campus-muted mt-1">
-                  Almost done, <strong>{googleProfile?.fullName}</strong>! Choose your college to finish registration.
-                </p>
+          {step === 'google_complete' && (
+            <form onSubmit={handleCompleteGoogleRegistration} className="space-y-4">
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center gap-3">
+                {googleOnboarding?.googleProfile?.avatar ? (
+                  <img
+                    src={googleOnboarding.googleProfile.avatar}
+                    alt={formData.fullName}
+                    className="w-9 h-9 rounded-full border border-emerald-300 object-cover"
+                  />
+                ) : (
+                  <ShieldCheck className="w-6 h-6 text-emerald-600 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-emerald-900">Google Account Verified</div>
+                  <div className="text-[11px] text-emerald-800 truncate">{formData.email}</div>
+                </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-campus-dark mb-1.5">College</label>
+                <label className="block text-xs font-semibold text-campus-dark mb-1">Full Name *</label>
+                <div className="relative">
+                  <User className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    required
+                    value={formData.fullName}
+                    onChange={(e) => setFormData({ ...formData, fullName: e.target.value })}
+                    placeholder="Enter your full name"
+                    className="w-full pl-10 pr-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-white focus:outline-none focus:border-campus-royal"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Verified Google Email</label>
+                  <input
+                    type="email"
+                    readOnly
+                    value={formData.email}
+                    className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-100 text-slate-600 cursor-not-allowed"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Mobile Number *</label>
+                  <div className="relative">
+                    <Phone className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="tel"
+                      required
+                      value={formData.mobileNumber}
+                      onChange={(e) => setFormData({ ...formData, mobileNumber: e.target.value })}
+                      placeholder="10-digit mobile number"
+                      className="w-full pl-10 pr-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-white focus:outline-none focus:border-campus-royal"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-campus-dark mb-1">Select College *</label>
                 <SearchableSelect
                   options={colleges}
                   value={formData.collegeId}
@@ -444,13 +532,66 @@ export default function Register() {
                 />
               </div>
 
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full py-2.5 px-4 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white text-xs font-bold shadow-sm disabled:opacity-60"
-              >
-                {loading ? 'Finishing Sign-Up...' : 'Complete Google Registration'}
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Roll Number</label>
+                  <input
+                    type="text"
+                    value={formData.rollNumber}
+                    onChange={(e) => setFormData({ ...formData, rollNumber: e.target.value })}
+                    placeholder="Optional roll no."
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Department</label>
+                  <input
+                    type="text"
+                    value={formData.department}
+                    onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Year</label>
+                  <select
+                    value={formData.year}
+                    onChange={(e) => setFormData({ ...formData, year: e.target.value })}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border bg-white"
+                  >
+                    {['1st Year', '2nd Year', '3rd Year', '4th Year'].map((yr) => (
+                      <option key={yr} value={yr}>
+                        {yr}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGoogleOnboarding(null);
+                    setStep('form');
+                    setError('');
+                  }}
+                  className="px-4 py-2.5 rounded-xl border border-campus-border text-xs font-semibold text-campus-muted hover:bg-slate-50"
+                >
+                  Back
+                </button>
+                <button
+                  type="submit"
+                  disabled={loading || !isGoogleFormValid}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-campus-royal hover:bg-campus-royal-hover text-white text-xs font-bold shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {loading ? (
+                    <LoadingSpinner size="sm" color="white" inline label="Creating Student Account..." />
+                  ) : (
+                    'Create Account'
+                  )}
+                </button>
+              </div>
             </form>
           )}
 

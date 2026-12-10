@@ -1,11 +1,16 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { studentAPI, notificationAPI, collegeAPI, busAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import { useAuth } from '../../context/AuthContext';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import UniversalMap from '../../components/UniversalMap';
 import SearchableSelect from '../../components/SearchableSelect';
 import LoadingSpinner from '../../components/LoadingSpinner';
+import {
+  getOrderedRouteSequence,
+  getDefaultTravelDirection,
+  formatHhMmSs,
+} from '../../utils/routeSequence';
 import {
   Bus,
   MapPin,
@@ -17,22 +22,22 @@ import {
   Building2,
   Compass,
   Footprints,
+  Bike,
+  Car,
   LocateFixed,
   ShieldAlert,
   CheckCircle2,
   AlertCircle,
+  RefreshCw,
+  ExternalLink,
+  ArrowLeftRight,
 } from 'lucide-react';
 
-function haversineMeters(lat1, lng1, lat2, lng2) {
-  const toRad = (d) => (d * Math.PI) / 180;
-  const R = 6371000;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
-}
+const TRAVEL_MODES = [
+  { id: 'walking', label: 'Walking', Icon: Footprints, gMode: 'walking' },
+  { id: 'bike', label: 'Bike', Icon: Bike, gMode: 'bicycling' },
+  { id: 'car', label: 'Car', Icon: Car, gMode: 'driving' },
+];
 
 function parseTimeStringToday(timeStr, offsetMinutes = 0) {
   if (!timeStr || typeof timeStr !== 'string') return null;
@@ -54,16 +59,6 @@ function formatClock(dateObj) {
   return dateObj.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-function formatCountdown(targetDate, nowMs) {
-  if (!targetDate) return '—';
-  const diffMin = Math.round((targetDate.getTime() - nowMs) / 60000);
-  if (diffMin <= 0) return 'Now';
-  if (diffMin < 60) return `${diffMin} min`;
-  const h = Math.floor(diffMin / 60);
-  const m = diffMin % 60;
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
-}
-
 function formatDistance(meters) {
   if (!Number.isFinite(meters)) return '—';
   if (meters < 1000) return `${meters} m`;
@@ -74,29 +69,36 @@ export default function StudentDashboard() {
   const { user } = useAuth();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshInFlightRef = useRef(false);
   const [error, setError] = useState('');
   const [liveData, setLiveData] = useState(null);
   const [announcements, setAnnouncements] = useState([]);
 
-  // College-scoped bus & boarding stop selector
+  // College-scoped bus, route direction, & boarding stop selector
   const [colleges, setColleges] = useState([]);
   const [selectedCollegeId, setSelectedCollegeId] = useState('');
   const [collegeBuses, setCollegeBuses] = useState([]);
   const [loadingBuses, setLoadingBuses] = useState(false);
   const [selectedBusId, setSelectedBusId] = useState('');
   const [selectedStopId, setSelectedStopId] = useState('');
+  const [viewDirection, setViewDirection] = useState(() => getDefaultTravelDirection(null));
 
-  // Explicit opt-in Student Geolocation for Smart Departure Recommendation
+  // Explicit opt-in Student Geolocation & Multi-Mode Travel Recommendation
   const [geoStatus, setGeoStatus] = useState('idle'); // 'idle' | 'requesting' | 'granted' | 'denied' | 'unsupported'
   const [geoError, setGeoError] = useState('');
   const [studentCoords, setStudentCoords] = useState(null);
+  const [travelMode, setTravelMode] = useState('walking'); // 'walking' | 'bike' | 'car'
+  const [modeRouteData, setModeRouteData] = useState(null);
+  const [modeLoading, setModeLoading] = useState(false);
+  const [modeError, setModeError] = useState('');
   const [nowMs, setNowMs] = useState(Date.now());
 
-  const navigate = useNavigate();
   const isStudentRole = user?.role === 'student';
 
+  // 1-second tick for real-time HH:MM:SS countdown
   useEffect(() => {
-    const tick = setInterval(() => setNowMs(Date.now()), 15000);
+    const tick = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
 
@@ -114,6 +116,9 @@ export default function StudentDashboard() {
           ...(prev || {}),
           busId: loc.busId,
           tripStarted: true,
+          hasLiveGps: true,
+          gpsStatus: loc.gpsStatus || 'live',
+          etaReliable: loc.etaReliable !== false,
           deviceStatus: 'online',
           direction: loc.direction,
           location: {
@@ -181,7 +186,7 @@ export default function StudentDashboard() {
       socket.emit('leave_bus', selectedBusId);
       clearInterval(poll);
     };
-  }, [selectedBusId]);
+  }, [selectedBusId, viewDirection, selectedStopId]);
 
   const fetchColleges = async () => {
     try {
@@ -219,9 +224,17 @@ export default function StudentDashboard() {
 
   const fetchBusLiveStatus = async (busId) => {
     try {
-      const res = await busAPI.getLiveLocation(busId);
+      const res = await busAPI.getLiveLocation(busId, {
+        direction: viewDirection,
+        stopId: selectedStopId || undefined,
+      });
       if (res.data.success) {
         setLiveData(res.data);
+        if (res.data.trip?.tripType === 'evening_drop') {
+          setViewDirection('college_to_stops');
+        } else if (res.data.trip?.tripType === 'morning_pickup') {
+          setViewDirection('stops_to_college');
+        }
       }
     } catch (e) {
       console.warn('Error loading live bus telemetry:', e);
@@ -248,11 +261,33 @@ export default function StudentDashboard() {
         if (res.data.assignedStop?._id) {
           setSelectedStopId((prev) => prev || res.data.assignedStop._id);
         }
+        if (res.data.activeTrip?.tripType) {
+          setViewDirection(getDefaultTravelDirection(res.data.activeTrip));
+        }
       }
     } catch (e) {
       setError('Failed to load your student dashboard. Please try refreshing.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleManualRefresh = async () => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    setRefreshing(true);
+    setError('');
+    try {
+      await Promise.all([
+        fetchDashboard(),
+        fetchAnnouncements(),
+        selectedBusId ? fetchBusLiveStatus(selectedBusId) : Promise.resolve(),
+      ]);
+    } catch (e) {
+      setError('Could not refresh live transit telemetry. Please try again.');
+    } finally {
+      setRefreshing(false);
+      refreshInFlightRef.current = false;
     }
   };
 
@@ -300,6 +335,12 @@ export default function StudentDashboard() {
   const chosenBus = collegeBuses.find((b) => String(b._id) === String(selectedBusId)) || null;
   const bus = chosenBus || data?.bus;
   const route = liveData?.route || chosenBus?.assignedRoute || data?.route;
+  const collegeObj =
+    liveData?.college ||
+    data?.college ||
+    colleges.find((c) => String(c._id) === String(selectedCollegeId)) ||
+    null;
+
   const activeTrip =
     liveData?.trip ||
     (data?.activeTrip && String(data?.bus?._id) === String(bus?._id) ? data.activeTrip : null);
@@ -308,17 +349,31 @@ export default function StudentDashboard() {
       (activeTrip && ['in_progress', 'delayed'].includes(activeTrip.status)) ||
       bus?.status === 'on_trip'
   );
+  const effectiveDirection = activeTrip
+    ? activeTrip.tripType === 'evening_drop'
+      ? 'college_to_stops'
+      : 'stops_to_college'
+    : viewDirection;
+
+  const orderedRoute = useMemo(
+    () => getOrderedRouteSequence(route, effectiveDirection, collegeObj),
+    [route, effectiveDirection, collegeObj]
+  );
+
+  const routeStops = orderedRoute.stops;
   const liveLoc = isTripStarted ? liveData?.location : null;
-  const hasRealGps =
+  const gpsStatus = liveData?.gpsStatus || (isTripStarted ? 'offline' : 'offline');
+  const hasRealGps = Boolean(
     isTripStarted &&
-    typeof liveLoc?.latitude === 'number' &&
-    typeof liveLoc?.longitude === 'number';
+      liveData?.etaReliable !== false &&
+      gpsStatus !== 'offline' &&
+      typeof liveLoc?.latitude === 'number' &&
+      typeof liveLoc?.longitude === 'number'
+  );
 
   const driver = liveData?.driver || bus?.assignedDriver;
-  const routeStops = useMemo(() => (route?.stops || []).slice().sort((a, b) => a.order - b.order), [route]);
-  const upcomingStops = isTripStarted ? liveData?.upcomingStops || [] : [];
+  const upcomingStops = hasRealGps ? liveData?.upcomingStops || [] : [];
 
-  // Target boarding stop (defaults to assignedStop or selectedStopId or first stop on route)
   const targetRouteStop = useMemo(() => {
     if (selectedStopId) {
       const found = routeStops.find((s) => String(s.stop?._id) === String(selectedStopId));
@@ -334,58 +389,181 @@ export default function StudentDashboard() {
   const targetStop = targetRouteStop?.stop || data?.assignedStop || null;
 
   const targetStopLiveEta = useMemo(() => {
-    if (!targetStop || !isTripStarted) return null;
+    if (!targetStop || !hasRealGps) return null;
     return upcomingStops.find((u) => String(u.stopId) === String(targetStop._id)) || null;
-  }, [targetStop, isTripStarted, upcomingStops]);
+  }, [targetStop, hasRealGps, upcomingStops]);
 
-  const departureRecommendation = useMemo(() => {
-    if (!studentCoords || !targetStop || typeof targetStop.latitude !== 'number') return null;
-    const straightMeters = haversineMeters(
-      studentCoords.latitude,
-      studentCoords.longitude,
-      targetStop.latitude,
-      targetStop.longitude
-    );
-    // Account for pedestrian street routing factor (1.2x) at avg walking pace 4.8 km/h (80 m/min)
-    const walkMeters = Math.round(straightMeters * 1.2);
-    const walkingMinutes = Math.max(1, Math.round(walkMeters / 80));
+  // Fetch real mode-specific route geometry, distance & ETA whenever coords/stop/mode change
+  useEffect(() => {
+    let cancelled = false;
+    async function loadTravelEta() {
+      if (
+        geoStatus !== 'granted' ||
+        !studentCoords ||
+        !targetStop ||
+        typeof targetStop.latitude !== 'number' ||
+        typeof targetStop.longitude !== 'number'
+      ) {
+        setModeRouteData(null);
+        return;
+      }
+
+      setModeLoading(true);
+      setModeError('');
+      try {
+        const res = await studentAPI.getTravelEta({
+          originLat: studentCoords.latitude,
+          originLng: studentCoords.longitude,
+          destLat: targetStop.latitude,
+          destLng: targetStop.longitude,
+          mode: travelMode,
+        });
+        if (!cancelled && res.data?.success) {
+          setModeRouteData(res.data);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setModeRouteData(null);
+          setModeError(
+            err.response?.data?.message ||
+              'Unable to calculate route for the selected travel mode right now.'
+          );
+        }
+      } finally {
+        if (!cancelled) setModeLoading(false);
+      }
+    }
+
+    loadTravelEta();
+    return () => {
+      cancelled = true;
+    };
+  }, [geoStatus, studentCoords?.latitude, studentCoords?.longitude, targetStop?._id, targetStop?.latitude, targetStop?.longitude, travelMode]);
+
+  // Schedule & Departed Status (strictly today's local date, NEVER shifts to tomorrow!)
+  const backendSchedule = liveData?.scheduleStatus || data?.scheduleStatus || null;
+  const departureEvaluation = useMemo(() => {
+    const baseTimeStr =
+      effectiveDirection === 'college_to_stops'
+        ? route?.eveningDepartureTime || '4:35 PM'
+        : route?.morningPickupTime || '8:00 AM';
+
+    const targetIndex = routeStops.findIndex((s) => String(s.stop?._id) === String(targetStop?._id));
+    let stopOffset = 0;
+    if (targetIndex > 0) {
+      if (Array.isArray(orderedRoute.legDurations) && orderedRoute.legDurations.length >= targetIndex) {
+        stopOffset = orderedRoute.legDurations
+          .slice(0, targetIndex)
+          .reduce((a, b) => a + (Number(b) || 0), 0);
+      } else {
+        stopOffset = targetIndex * 4;
+      }
+    }
+
+    // Never call setDate(+1); keep strictly anchored to TODAY
+    const todayScheduledStopDate = parseTimeStringToday(baseTimeStr, stopOffset);
+
+    let busDeparted = false;
+    if (backendSchedule && backendSchedule.travelDirection === effectiveDirection) {
+      busDeparted = Boolean(backendSchedule.busDeparted);
+    } else if (isTripStarted) {
+      // Check if active bus has already moved past student's stop
+      const stopOrd = targetRouteStop?.order || targetIndex + 1;
+      if (stopOrd > 0 && Number.isFinite(activeTrip?.currentStopIndex) && activeTrip.currentStopIndex > stopOrd) {
+        busDeparted = true;
+      }
+    } else if (todayScheduledStopDate && nowMs > todayScheduledStopDate.getTime() + 2 * 60000) {
+      busDeparted = true;
+    }
 
     let busArrivalDate = null;
     let arrivalSource = 'scheduled';
 
-    if (isTripStarted && targetStopLiveEta && Number.isFinite(targetStopLiveEta.etaMinutes)) {
-      busArrivalDate = new Date(nowMs + targetStopLiveEta.etaMinutes * 60000);
+    if (hasRealGps && targetStopLiveEta) {
+      busArrivalDate = targetStopLiveEta.estimatedArrivalIso
+        ? new Date(targetStopLiveEta.estimatedArrivalIso)
+        : new Date(nowMs + targetStopLiveEta.etaMinutes * 60000);
       arrivalSource = 'live';
-    } else if (route?.morningPickupTime) {
-      const offset = Number(targetRouteStop?.scheduledTimeOffsetMinutes ?? ((targetRouteStop?.order || 1) - 1) * 4);
-      const parsed = parseTimeStringToday(route.morningPickupTime, offset);
-      if (parsed) {
-        if (parsed.getTime() < nowMs - 30 * 60000) {
-          parsed.setDate(parsed.getDate() + 1);
-        }
-        busArrivalDate = parsed;
-      }
+    } else if (!isTripStarted && !busDeparted && todayScheduledStopDate) {
+      busArrivalDate = todayScheduledStopDate;
+      arrivalSource = 'scheduled';
     }
 
-    if (!busArrivalDate) return { straightMeters, walkMeters, walkingMinutes, busArrivalDate: null };
-
-    const recommendedStopArrival = new Date(busArrivalDate.getTime() - 2 * 60000);
-    const recommendedDeparture = new Date(recommendedStopArrival.getTime() - walkingMinutes * 60000);
-    const minsUntilLeave = Math.round((recommendedDeparture.getTime() - nowMs) / 60000);
-    const shouldLeaveNow = minsUntilLeave <= 2 && busArrivalDate.getTime() > nowMs;
-
     return {
-      straightMeters,
-      walkMeters,
-      walkingMinutes,
+      busDeparted,
       busArrivalDate,
       arrivalSource,
+      todayScheduledStopDate,
+    };
+  }, [
+    effectiveDirection,
+    route?.morningPickupTime,
+    route?.eveningDepartureTime,
+    routeStops,
+    orderedRoute.legDurations,
+    targetStop?._id,
+    targetRouteStop?.order,
+    backendSchedule,
+    isTripStarted,
+    activeTrip?.currentStopIndex,
+    hasRealGps,
+    targetStopLiveEta,
+    nowMs,
+  ]);
+
+  const departureRecommendation = useMemo(() => {
+    if (geoStatus !== 'granted' || !studentCoords || !targetStop) return null;
+
+    const busDeparted = departureEvaluation.busDeparted;
+    const busArrivalDate = departureEvaluation.busArrivalDate;
+
+    const travelMeters = modeRouteData?.distanceMeters ?? null;
+    const travelMinutes = modeRouteData?.durationMinutes ?? null;
+    const travelSeconds = modeRouteData?.durationSeconds ?? null;
+
+    if (busDeparted) {
+      return {
+        busDeparted: true,
+        travelMeters,
+        travelMinutes,
+        busArrivalDate: departureEvaluation.todayScheduledStopDate,
+        arrivalSource: departureEvaluation.arrivalSource,
+      };
+    }
+
+    if (!busArrivalDate || !Number.isFinite(travelMinutes)) {
+      return {
+        busDeparted: false,
+        travelMeters,
+        travelMinutes,
+        busArrivalDate,
+        arrivalSource: departureEvaluation.arrivalSource,
+      };
+    }
+
+    const recommendedStopArrival = new Date(busArrivalDate.getTime() - 2 * 60000);
+    const recommendedDeparture = new Date(
+      recommendedStopArrival.getTime() - (Number.isFinite(travelSeconds) ? travelSeconds * 1000 : travelMinutes * 60000)
+    );
+    const secondsUntilLeave = Math.max(0, Math.floor((recommendedDeparture.getTime() - nowMs) / 1000));
+    const secondsUntilBus = Math.max(0, Math.floor((busArrivalDate.getTime() - nowMs) / 1000));
+    const shouldLeaveNow = secondsUntilLeave <= 120 && secondsUntilBus > 0;
+
+    return {
+      busDeparted: false,
+      travelMeters,
+      travelMinutes,
+      busArrivalDate,
+      arrivalSource: departureEvaluation.arrivalSource,
       recommendedStopArrival,
       recommendedDeparture,
-      minsUntilLeave,
+      secondsUntilLeave,
+      secondsUntilBus,
+      countdownText: formatHhMmSs(secondsUntilLeave),
+      busCountdownText: formatHhMmSs(secondsUntilBus),
       shouldLeaveNow,
     };
-  }, [studentCoords, targetStop, targetRouteStop, isTripStarted, targetStopLiveEta, route?.morningPickupTime, nowMs]);
+  }, [geoStatus, studentCoords, targetStop, modeRouteData, departureEvaluation, nowMs]);
 
   if (loading) {
     return <LoadingSpinner fullScreen size="lg" label="Loading your transit dashboard..." />;
@@ -398,8 +576,17 @@ export default function StudentDashboard() {
     colleges.find((c) => String(c._id) === String(selectedCollegeId))?.collegeName ||
     'Campus Bus Mate';
 
+  const activeTravelModeObj = TRAVEL_MODES.find((m) => m.id === travelMode) || TRAVEL_MODES[0];
+
   const getStatusBadge = () => {
     if (!bus) return <span className="text-slate-400 text-xs">Select a Bus</span>;
+    if (departureEvaluation.busDeparted) {
+      return (
+        <span className="px-2.5 py-1 text-xs font-bold rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+          Bus Already Departed
+        </span>
+      );
+    }
     if (activeTrip?.status === 'delayed') {
       return (
         <span className="px-2.5 py-1 text-xs font-bold rounded-full bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-1.5">
@@ -412,13 +599,13 @@ export default function StudentDashboard() {
       return (
         <span className="px-2.5 py-1 text-xs font-bold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1.5">
           <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          Trip In Progress
+          {hasRealGps ? 'Live GPS Active' : 'Trip Active (GPS Pending)'}
         </span>
       );
     }
     return (
       <span className="px-2.5 py-1 text-xs font-semibold rounded-full bg-slate-100 text-slate-600 border border-slate-200">
-        Trip Not Started
+        Scheduled Today
       </span>
     );
   };
@@ -440,8 +627,18 @@ export default function StudentDashboard() {
             ) : null}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {getStatusBadge()}
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            disabled={refreshing}
+            className="p-2 rounded-xl border border-campus-border bg-white hover:bg-slate-50 text-campus-navy transition disabled:opacity-60"
+            title="Refresh Dashboard Telemetry"
+            aria-label="Refresh Dashboard"
+          >
+            <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin text-campus-royal' : ''}`} />
+          </button>
           <Link
             to={`/student/tracking${selectedBusId ? `?busId=${selectedBusId}` : ''}`}
             className="flex items-center gap-1.5 px-4 py-2 bg-campus-royal hover:bg-campus-royal-hover text-white text-xs font-semibold rounded-xl transition shadow-sm"
@@ -459,7 +656,7 @@ export default function StudentDashboard() {
         </div>
       )}
 
-      {/* College-Isolated Bus & Boarding Stop Selector */}
+      {/* College-Isolated Bus, Travel Direction & Boarding Stop Selector */}
       <div className="bg-white rounded-2xl p-5 sm:p-6 border border-campus-border shadow-soft space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
@@ -471,12 +668,40 @@ export default function StudentDashboard() {
               Showing authorized buses and routes for <strong>{studentCollegeName}</strong>.
             </p>
           </div>
-          <Link
-            to="/student/tracking"
-            className="text-xs font-semibold text-campus-royal hover:underline flex items-center gap-1 shrink-0"
-          >
-            Full Bus Search & Live Map <ArrowRight className="w-3.5 h-3.5" />
-          </Link>
+          <div className="flex items-center gap-2">
+            {!activeTrip && (
+              <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setViewDirection('stops_to_college')}
+                  className={`px-2.5 py-1 rounded-lg transition ${
+                    effectiveDirection === 'stops_to_college'
+                      ? 'bg-white text-campus-navy shadow-xs font-bold'
+                      : 'text-campus-muted'
+                  }`}
+                >
+                  Stops → College
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewDirection('college_to_stops')}
+                  className={`px-2.5 py-1 rounded-lg transition ${
+                    effectiveDirection === 'college_to_stops'
+                      ? 'bg-white text-campus-navy shadow-xs font-bold'
+                      : 'text-campus-muted'
+                  }`}
+                >
+                  College → Stops
+                </button>
+              </div>
+            )}
+            <Link
+              to="/student/tracking"
+              className="text-xs font-semibold text-campus-royal hover:underline flex items-center gap-1 shrink-0"
+            >
+              Full Bus Search <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
@@ -515,7 +740,7 @@ export default function StudentDashboard() {
                 onChange={(val) => setSelectedBusId(val)}
                 disabled={!selectedCollegeId}
                 placeholder={collegeBuses.length === 0 ? 'No buses available' : 'Search bus number or route...'}
-                searchPlaceholder="Search bus number, route, or stop..."
+                searchPlaceholder="Search bus number, route, or stop (typos supported)..."
                 getOptionValue={(b) => b._id}
                 getOptionLabel={(b) => `${b.busNumber}${b.assignedRoute?.name ? ` – ${b.assignedRoute.name}` : ''}`}
                 getOptionSubLabel={(b) =>
@@ -538,7 +763,7 @@ export default function StudentDashboard() {
                 <option value="">No route stops loaded</option>
               ) : (
                 routeStops.map((s) => (
-                  <option key={s.stop?._id} value={s.stop?._id}>
+                  <option key={`${s.stop?._id}_${s.order}`} value={s.stop?._id}>
                     {s.order}. {s.stop?.name}
                   </option>
                 ))
@@ -548,16 +773,16 @@ export default function StudentDashboard() {
         </div>
       </div>
 
-      {/* Smart Departure Recommendations Card (Opt-in Location Access) */}
-      <div className="bg-gradient-to-br from-white to-blue-50/40 rounded-2xl p-5 sm:p-6 border border-campus-border shadow-soft">
+      {/* Smart Departure Recommendations & Travel Mode Card */}
+      <div className="bg-gradient-to-br from-white to-blue-50/40 rounded-2xl p-5 sm:p-6 border border-campus-border shadow-soft space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-bold text-campus-navy flex items-center gap-2">
-              <Footprints className="w-4 h-4 text-campus-royal" />
+              <activeTravelModeObj.Icon className="w-4 h-4 text-campus-royal" />
               Smart Departure Recommendation
             </h2>
             <p className="text-xs text-campus-muted mt-0.5">
-              Leave home at the ideal time to arrive at your stop at least <strong>2 minutes</strong> before the bus arrives.
+              Choose how you travel to your stop and get a live <strong>HH:MM:SS</strong> leave-home countdown (with a 2-minute stop safety buffer).
             </p>
           </div>
 
@@ -578,92 +803,176 @@ export default function StudentDashboard() {
               )}
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={requestStudentLocation}
-              className="px-3 py-1.5 rounded-xl border border-campus-border bg-white hover:bg-slate-50 text-xs font-semibold text-campus-navy flex items-center gap-1.5 self-start sm:self-center"
-            >
-              <LocateFixed className="w-3.5 h-3.5 text-campus-teal" />
-              Refresh My Location
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+              {/* Travel Mode Pills */}
+              <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-campus-border">
+                {TRAVEL_MODES.map(({ id, label, Icon }) => {
+                  const active = travelMode === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setTravelMode(id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                        active
+                          ? 'bg-campus-navy text-white shadow-xs'
+                          : 'text-campus-muted hover:text-campus-navy'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={requestStudentLocation}
+                className="px-3 py-1.5 rounded-xl border border-campus-border bg-white hover:bg-slate-50 text-xs font-semibold text-campus-navy flex items-center gap-1.5"
+              >
+                <LocateFixed className="w-3.5 h-3.5 text-campus-teal" />
+                Refresh Location
+              </button>
+            </div>
           )}
         </div>
 
         {geoError && (
-          <div className="mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center gap-2">
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0" />
             <span>{geoError}</span>
           </div>
         )}
 
         {geoStatus === 'idle' && !geoError && (
-          <div className="mt-3 p-3.5 rounded-xl bg-slate-50 border border-campus-border text-xs text-campus-muted">
-            Click <strong>Allow Current Location</strong> to calculate walking distance & recommended departure time to{' '}
-            <strong>{targetStop?.name || 'your bus stop'}</strong>. Your location is read once on request and never tracked continuously.
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-campus-border text-xs text-campus-muted">
+            Click <strong>Allow Current Location</strong> to choose Walking, Bike, or Car and compute real route distance & countdown to{' '}
+            <strong>{targetStop?.name || 'your bus stop'}</strong>. Your GPS is read only when requested.
           </div>
         )}
 
-        {departureRecommendation && (
-          <div className="mt-4 space-y-3">
-            {departureRecommendation.shouldLeaveNow && (
-              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>
-                  Time to leave now! Walk {formatDistance(departureRecommendation.walkMeters)} ({departureRecommendation.walkingMinutes} min) to reach{' '}
-                  {targetStop?.name} by {formatClock(departureRecommendation.recommendedStopArrival)}.
-                </span>
-              </div>
+        {modeError && geoStatus === 'granted' && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center justify-between gap-2">
+            <span>{modeError}</span>
+            {targetStop?.latitude && studentCoords && (
+              <a
+                href={`https://www.google.com/maps/dir/?api=1&origin=${studentCoords.latitude},${studentCoords.longitude}&destination=${targetStop.latitude},${targetStop.longitude}&travelmode=${activeTravelModeObj.gMode}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-bold text-campus-royal hover:underline inline-flex items-center gap-1 shrink-0"
+              >
+                Open Google Maps <ExternalLink className="w-3 h-3" />
+              </a>
             )}
+          </div>
+        )}
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
-              <div className="p-3 rounded-xl bg-white border border-campus-border">
-                <span className="text-[11px] text-campus-muted block">Distance to Stop</span>
-                <span className="font-bold text-sm text-campus-navy block mt-0.5">
-                  {formatDistance(departureRecommendation.walkMeters)}
-                </span>
-                <span className="text-[10px] text-campus-muted truncate block">{targetStop?.name}</span>
-              </div>
+        {geoStatus === 'granted' && modeLoading && (
+          <div className="p-4 rounded-xl bg-white border border-campus-border flex items-center justify-center">
+            <LoadingSpinner size="sm" inline label={`Calculating real ${activeTravelModeObj.label.toLowerCase()} route & ETA...`} />
+          </div>
+        )}
 
-              <div className="p-3 rounded-xl bg-white border border-campus-border">
-                <span className="text-[11px] text-campus-muted block">Walking Time</span>
-                <span className="font-bold text-sm text-campus-navy block mt-0.5">
-                  {departureRecommendation.walkingMinutes} mins
-                </span>
-                <span className="text-[10px] text-campus-muted block">~4.8 km/h pace</span>
+        {geoStatus === 'granted' && !modeLoading && departureRecommendation && (
+          <div className="space-y-3">
+            {departureRecommendation.busDeparted ? (
+              <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>
+                    Bus Already Departed — Today&apos;s{' '}
+                    {effectiveDirection === 'college_to_stops' ? 'evening' : 'morning'} scheduled trip at{' '}
+                    {formatClock(departureRecommendation.busArrivalDate)} has already left.
+                    {effectiveDirection === 'stops_to_college'
+                      ? ' Switch to College → Stops if checking the evening return schedule.'
+                      : ' Schedule resets automatically tomorrow.'}
+                  </span>
+                </div>
               </div>
+            ) : (
+              <>
+                {departureRecommendation.shouldLeaveNow && (
+                  <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      Time to leave now ({activeTravelModeObj.label})! Travel{' '}
+                      {formatDistance(departureRecommendation.travelMeters)} ({departureRecommendation.travelMinutes} min) to reach{' '}
+                      {targetStop?.name} by {formatClock(departureRecommendation.recommendedStopArrival)}.
+                    </span>
+                  </div>
+                )}
 
-              <div className="p-3 rounded-xl bg-white border border-campus-border">
-                <span className="text-[11px] text-campus-muted block">
-                  Bus Arrival ({departureRecommendation.arrivalSource === 'live' ? 'Live' : 'Sched'})
-                </span>
-                <span className="font-bold text-sm text-campus-navy block mt-0.5">
-                  {formatClock(departureRecommendation.busArrivalDate)}
-                </span>
-                <span className="text-[10px] text-campus-teal font-semibold block">
-                  Countdown: {formatCountdown(departureRecommendation.busArrivalDate, nowMs)}
-                </span>
-              </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
+                  <div className="p-3 rounded-xl bg-white border border-campus-border">
+                    <span className="text-[11px] text-campus-muted block">
+                      {activeTravelModeObj.label} Distance
+                    </span>
+                    <span className="font-bold text-sm text-campus-navy block mt-0.5">
+                      {formatDistance(departureRecommendation.travelMeters)}
+                    </span>
+                    <span className="text-[10px] text-campus-muted truncate block">{targetStop?.name}</span>
+                  </div>
 
-              <div className="p-3 rounded-xl bg-white border border-campus-border">
-                <span className="text-[11px] text-campus-muted block">Arrive at Stop By</span>
-                <span className="font-bold text-sm text-campus-navy block mt-0.5">
-                  {formatClock(departureRecommendation.recommendedStopArrival)}
-                </span>
-                <span className="text-[10px] text-campus-muted block">Includes 2m safety buffer</span>
-              </div>
+                  <div className="p-3 rounded-xl bg-white border border-campus-border">
+                    <span className="text-[11px] text-campus-muted block">
+                      {activeTravelModeObj.label} Time
+                    </span>
+                    <span className="font-bold text-sm text-campus-navy block mt-0.5">
+                      {departureRecommendation.travelMinutes ? `${departureRecommendation.travelMinutes} mins` : '—'}
+                    </span>
+                    <span className="text-[10px] text-campus-teal font-semibold block truncate">
+                      {modeRouteData?.trafficAware
+                        ? 'Google Traffic ETA'
+                        : modeRouteData?.provider?.includes('osrm')
+                        ? 'Street Network Route'
+                        : 'Mode ETA'}
+                    </span>
+                  </div>
 
-              <div className="p-3 rounded-xl bg-campus-navy text-white border border-campus-navy">
-                <span className="text-[11px] text-slate-300 block">Leave Home At</span>
-                <span className="font-bold text-base text-white block mt-0.5">
-                  {formatClock(departureRecommendation.recommendedDeparture)}
-                </span>
-                <span className="text-[10px] text-teal-300 font-semibold block">
-                  {departureRecommendation.minsUntilLeave > 0
-                    ? `In ${departureRecommendation.minsUntilLeave} mins`
-                    : 'Leave now!'}
-                </span>
-              </div>
-            </div>
+                  <div className="p-3 rounded-xl bg-white border border-campus-border">
+                    <span className="text-[11px] text-campus-muted block">
+                      Bus Arrival ({departureRecommendation.arrivalSource === 'live' ? 'Live GPS' : 'Sched'})
+                    </span>
+                    <span className="font-bold text-sm text-campus-navy block mt-0.5">
+                      {formatClock(departureRecommendation.busArrivalDate)}
+                    </span>
+                    <span className="text-[10px] text-campus-teal font-mono font-bold block">
+                      Arrives in {departureRecommendation.busCountdownText || '—'}
+                    </span>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-white border border-campus-border">
+                    <span className="text-[11px] text-campus-muted block">Arrive at Stop By</span>
+                    <span className="font-bold text-sm text-campus-navy block mt-0.5">
+                      {formatClock(departureRecommendation.recommendedStopArrival)}
+                    </span>
+                    <span className="text-[10px] text-campus-muted block">2 min waiting buffer</span>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-campus-navy text-white border border-campus-navy">
+                    <span className="text-[11px] text-slate-300 block">
+                      Leave Home ({formatClock(departureRecommendation.recommendedDeparture)})
+                    </span>
+                    <span className="font-mono font-bold text-sm text-teal-300 block mt-0.5">
+                      {departureRecommendation.secondsUntilLeave > 0
+                        ? `Leave home in ${departureRecommendation.countdownText}`
+                        : 'Leave home now!'}
+                    </span>
+                    {modeRouteData?.googleMapsUrl && (
+                      <a
+                        href={modeRouteData.googleMapsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[10px] text-blue-200 hover:underline inline-flex items-center gap-1 mt-0.5"
+                      >
+                        Check in Google Maps <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -695,22 +1004,29 @@ export default function StudentDashboard() {
           </div>
           <p className="text-[11px] text-campus-muted mt-1 flex items-center gap-1">
             <Compass className="w-3 h-3" />
-            {hasRealGps ? `${liveData?.direction || 'Moving'} • ${Math.round(liveLoc.speed || 0)} km/h` : studentCollegeName}
+            {hasRealGps
+              ? `${liveData?.direction || 'Moving'} • ${Math.round(liveLoc.speed || 0)} km/h`
+              : effectiveDirection === 'college_to_stops'
+              ? 'College → Stops'
+              : 'Stops → College'}
           </p>
         </div>
 
         <div className="bg-white p-5 rounded-2xl border border-campus-border shadow-soft">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-campus-muted">Scheduled Timings</span>
+            <span className="text-xs font-semibold text-campus-muted">Today&apos;s Schedule</span>
             <div className="w-8 h-8 rounded-lg bg-purple-50 text-purple-600 flex items-center justify-center">
-              <MapPin className="w-4 h-4" />
+              <ArrowLeftRight className="w-4 h-4" />
             </div>
           </div>
           <div className="mt-2 text-base font-bold text-campus-navy truncate">
-            {route?.morningPickupTime || '8:00 AM'} / {route?.eveningDepartureTime || '4:35 PM'}
+            {effectiveDirection === 'college_to_stops'
+              ? `Evening: ${route?.eveningDepartureTime || '4:35 PM'}`
+              : `Morning: ${route?.morningPickupTime || '8:00 AM'}`}
           </div>
           <p className="text-[11px] text-campus-muted mt-1 truncate">
-            {route?.name || 'No route linked'}
+            {orderedRoute.startingLocation || route?.startingLocation} →{' '}
+            {orderedRoute.destination || route?.destination}
           </p>
         </div>
 
@@ -724,19 +1040,25 @@ export default function StudentDashboard() {
             </div>
           </div>
           <div className="mt-2 text-xl font-bold text-campus-navy">
-            {isTripStarted
+            {departureEvaluation.busDeparted
+              ? 'Bus Left'
+              : hasRealGps
               ? targetStopLiveEta
                 ? `${targetStopLiveEta.etaMinutes} Mins`
                 : activeTrip?.nextStop?.etaMinutes !== undefined
                 ? `${activeTrip.nextStop.etaMinutes} Mins`
                 : 'Live'
+              : isTripStarted
+              ? 'GPS Outdated'
               : 'Not Started'}
           </div>
           <p className="text-[11px] text-campus-muted mt-1 truncate">
-            {isTripStarted && targetStopLiveEta
-              ? `Remaining: ${formatDistance(targetStopLiveEta.distanceMeters)}`
-              : isTripStarted && activeTrip?.nextStop?.name
-              ? `Next: ${activeTrip.nextStop.name}`
+            {departureEvaluation.busDeparted
+              ? 'Today’s bus has already departed'
+              : hasRealGps && targetStopLiveEta
+              ? `Remaining: ${formatDistance(targetStopLiveEta.distanceMeters)}${gpsStatus === 'stale' ? ' (GPS lagged)' : ''}`
+              : isTripStarted
+              ? liveData?.gpsMessage || 'Awaiting fresh driver GPS'
               : 'Driver has not started the trip yet'}
           </p>
         </div>
@@ -749,7 +1071,7 @@ export default function StudentDashboard() {
             <div className="flex items-center gap-2">
               <Navigation className="w-4 h-4 text-campus-royal" />
               <h2 className="font-bold text-sm text-campus-navy">
-                {bus ? `${bus.busNumber} Route & ${isTripStarted ? 'Live Bus GPS' : 'Scheduled Route'}` : 'Route Preview'}
+                {bus ? `${bus.busNumber} Route & ${hasRealGps ? 'Live Bus GPS' : 'Route Map'}` : 'Route Preview'}
               </h2>
             </div>
             <div className="flex items-center gap-3 text-[11px] text-campus-muted">
@@ -778,35 +1100,43 @@ export default function StudentDashboard() {
                 : null
             }
             studentLocation={studentCoords}
+            studentToStopGeometry={modeRouteData?.geometry || []}
+            studentTravelMode={travelMode}
             stops={routeStops}
-            roadGeometry={route?.roadGeometry || []}
+            roadGeometry={orderedRoute.roadGeometry || []}
             routeColor={route?.color || '#2563EB'}
             routingStatus={route?.routingStatus || 'ok'}
             routingError={route?.routingError || ''}
             busNumber={bus?.busNumber || 'BUS'}
-            nextStopName={isTripStarted ? activeTrip?.nextStop?.name : ''}
+            nextStopName={hasRealGps ? activeTrip?.nextStop?.name : ''}
             highlightStopName={targetStop?.name}
-            currentStopOrder={isTripStarted ? activeTrip?.currentStopIndex || 0 : 0}
+            currentStopOrder={hasRealGps ? activeTrip?.currentStopIndex || 0 : 0}
+            contextKey={`${selectedBusId}:${effectiveDirection}`}
             height="350px"
           />
         </div>
 
         {/* Route Stops Card */}
         <div className="bg-white p-5 rounded-2xl border border-campus-border shadow-soft flex flex-col">
-          <h2 className="font-bold text-sm text-campus-navy mb-3">
-            Route Stop Sequence ({routeStops.length})
-          </h2>
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="font-bold text-sm text-campus-navy">
+              Route Sequence ({routeStops.length})
+            </h2>
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-campus-dark">
+              {effectiveDirection === 'college_to_stops' ? 'College → Stops' : 'Stops → College'}
+            </span>
+          </div>
           <div className="flex-1 overflow-y-auto space-y-2.5 max-h-[350px] pr-1">
             {routeStops.length > 0 ? (
               routeStops.map((s, idx) => {
                 const stopObj = s.stop || s;
                 const isMyStop = targetStop && String(stopObj._id) === String(targetStop._id);
-                const isCurrentNext = isTripStarted && stopObj.name === activeTrip?.nextStop?.name;
+                const isCurrentNext = hasRealGps && stopObj.name === activeTrip?.nextStop?.name;
                 const liveStopEta = upcomingStops.find((u) => String(u.stopId) === String(stopObj._id));
 
                 return (
                   <div
-                    key={stopObj._id || idx}
+                    key={`${stopObj._id || idx}_${s.order}`}
                     onClick={() => stopObj._id && setSelectedStopId(stopObj._id)}
                     className={`p-3 rounded-xl border text-xs cursor-pointer transition ${
                       isMyStop
@@ -818,7 +1148,7 @@ export default function StudentDashboard() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold text-campus-navy">
-                        {s.order || idx + 1}. {stopObj.name}
+                        {s.order}. {stopObj.name}
                       </span>
                       {isMyStop && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-campus-royal text-white shrink-0">
@@ -833,7 +1163,8 @@ export default function StudentDashboard() {
                     </div>
                     {hasRealGps && liveStopEta ? (
                       <p className="text-[11px] text-campus-royal font-semibold mt-1">
-                        ETA ~{liveStopEta.etaMinutes} min • {formatDistance(liveStopEta.distanceMeters)}
+                        ETA ~{liveStopEta.etaMinutes} min ({formatClock(new Date(liveStopEta.estimatedArrivalIso))}) •{' '}
+                        {formatDistance(liveStopEta.distanceMeters)}
                       </p>
                     ) : (
                       stopObj.address && (

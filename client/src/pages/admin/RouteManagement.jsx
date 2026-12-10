@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import UniversalMap from '../../components/UniversalMap';
 import SearchableSelect from '../../components/SearchableSelect';
 import LocationPickerMap from '../../components/LocationPickerMap';
+import { smartFuzzyFilter } from '../../utils/fuzzySearch';
 import {
   Compass,
   Plus,
@@ -263,17 +264,14 @@ export default function RouteManagement() {
     }
   };
 
-  const filteredRoutes = routes.filter((r) => {
-    if (!searchQuery.trim()) return true;
-    const term = searchQuery.toLowerCase();
-    return (
-      r.name?.toLowerCase().includes(term) ||
-      r.busNumber?.toLowerCase().includes(term) ||
-      r.startingLocation?.toLowerCase().includes(term) ||
-      r.collegeId?.collegeName?.toLowerCase().includes(term) ||
-      r.stops?.some((s) => s.stop?.name?.toLowerCase().includes(term))
-    );
-  });
+  const filteredRoutes = smartFuzzyFilter(routes, searchQuery, [
+    { name: 'busNumber', weight: 2 },
+    { name: 'name', weight: 2 },
+    { name: 'code', weight: 1.8 },
+    { name: 'startingLocation', weight: 1.5 },
+    { name: 'collegeId.collegeName', weight: 1.2 },
+    { name: 'stops', weight: 1.5, getFn: (r) => (r.stops || []).map((s) => s.stop?.name || '') },
+  ]);
 
   const stopLookup = new Map(allStops.map((s) => [s._id, s]));
 

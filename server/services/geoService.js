@@ -1,8 +1,10 @@
 /**
- * Geo calculation utilities for CampusBus (Vasavi College of Engineering, Hyderabad)
+ * Geo calculation utilities for CampusBus (Multi-College Smart Transit)
  */
 
 const EARTH_RADIUS_KM = 6371;
+const GPS_STALE_SECONDS = 120; // >2 mins triggers stale indicator
+const GPS_OFFLINE_SECONDS = 600; // >10 mins hides unreliable live GPS
 
 /**
  * Calculate distance in meters between two lat/lng coordinates (Haversine formula)
@@ -44,20 +46,108 @@ function headingToDirection(heading = 0) {
 }
 
 /**
- * Calculate Estimated Time of Arrival (ETA) in minutes
- * Uses realistic Hyderabad urban transit speed (min 20 km/h) and optional exact road distance
+ * Smooth speed using recent GPS polyline history (EMA) to prevent erratic ETA jumps.
+ * Clamps extreme GPS spikes to [14, 55] km/h and defaults to 26 km/h urban speed when paused in traffic.
  */
-function calculateEtaMinutes(distanceMeters, speedKmh = 28, isRoadDistance = false) {
+function computeSmoothedSpeedKmh(currentSpeed = 0, history = []) {
+  const recentSamples = (history || [])
+    .slice(-5)
+    .map((pt) => Number(pt?.speed))
+    .filter((s) => Number.isFinite(s) && s >= 4 && s <= 85);
+
+  const rawCurr = Number(currentSpeed);
+  if (Number.isFinite(rawCurr) && rawCurr >= 4 && rawCurr <= 85) {
+    recentSamples.push(rawCurr);
+  }
+
+  if (recentSamples.length === 0) {
+    return 26; // Realistic Hyderabad urban bus moving average
+  }
+
+  // Weighted EMA giving stronger weight to latest readings while smoothing noise
+  let ema = recentSamples[0];
+  const alpha = 0.4;
+  for (let i = 1; i < recentSamples.length; i += 1) {
+    ema = alpha * recentSamples[i] + (1 - alpha) * ema;
+  }
+
+  return Math.max(14, Math.min(55, Math.round(ema)));
+}
+
+/**
+ * Evaluate GPS freshness so students never see misleading ETAs from old coordinates
+ */
+function evaluateGpsStatus(location, now = new Date()) {
+  if (
+    !location ||
+    typeof location.latitude !== 'number' ||
+    typeof location.longitude !== 'number'
+  ) {
+    return {
+      gpsStatus: 'offline',
+      gpsAgeSeconds: null,
+      etaReliable: false,
+      gpsMessage: 'Driver GPS unavailable. Awaiting live signal from vehicle.',
+    };
+  }
+
+  const updatedAt = location.updatedAt ? new Date(location.updatedAt) : null;
+  if (!updatedAt || Number.isNaN(updatedAt.getTime())) {
+    return {
+      gpsStatus: 'live',
+      gpsAgeSeconds: 0,
+      etaReliable: true,
+      gpsMessage: 'Live GPS active',
+    };
+  }
+
+  const ageSeconds = Math.max(0, Math.round((now.getTime() - updatedAt.getTime()) / 1000));
+  if (ageSeconds > GPS_OFFLINE_SECONDS) {
+    return {
+      gpsStatus: 'offline',
+      gpsAgeSeconds: ageSeconds,
+      etaReliable: false,
+      gpsMessage: `GPS signal outdated (${Math.round(ageSeconds / 60)} min ago). Live ETA unavailable.`,
+    };
+  }
+  if (ageSeconds > GPS_STALE_SECONDS) {
+    return {
+      gpsStatus: 'stale',
+      gpsAgeSeconds: ageSeconds,
+      etaReliable: true,
+      gpsMessage: `GPS last updated ${Math.round(ageSeconds / 60)} min ago — ETA may lag slightly.`,
+    };
+  }
+  return {
+    gpsStatus: 'live',
+    gpsAgeSeconds: ageSeconds,
+    etaReliable: true,
+    gpsMessage: 'Live GPS active',
+  };
+}
+
+/**
+ * Calculate Estimated Time of Arrival (ETA) in minutes
+ */
+function calculateEtaMinutes(distanceMeters, speedKmh = 26, isRoadDistance = false) {
   if (distanceMeters <= 80) return 0;
-  const effectiveSpeed = Math.max(Number(speedKmh) || 28, 20);
+  const effectiveSpeed = Math.max(Number(speedKmh) || 26, 14);
   const distanceKm = distanceMeters / 1000;
-  // Road factor 1.25x only when straight-line fallback is used
   const hours = (distanceKm * (isRoadDistance ? 1 : 1.25)) / effectiveSpeed;
   return Math.max(1, Math.round(hours * 60));
 }
 
 function getEffectiveStopCoords(stopDoc, direction = 'onward') {
   if (!stopDoc) return null;
+  if (
+    Number.isFinite(stopDoc.effectiveLatitude) &&
+    Number.isFinite(stopDoc.effectiveLongitude)
+  ) {
+    return {
+      latitude: stopDoc.effectiveLatitude,
+      longitude: stopDoc.effectiveLongitude,
+    };
+  }
   if (direction === 'return' && Number.isFinite(stopDoc.returnCoordinates?.latitude)) {
     return {
       latitude: stopDoc.returnCoordinates.latitude,
@@ -106,27 +196,39 @@ function geometryDistanceMeters(roadGeometry, fromIdx, toIdx) {
 }
 
 /**
- * Determine the next upcoming stop and ETA for all upcoming stops along the route
- * using directional stop coordinates, route geometry, and stored OSRM/Google leg distances/durations.
+ * Determine the next upcoming stop and accurate per-stop ETAs along the route.
+ * Combines live GPS position, route polyline geometry, stored road leg durations,
+ * and smoothed vehicle speed (with monotonicity guard via previousStopIndex).
  */
 function determineNextStop(
   currentLat,
   currentLng,
   stops = [],
-  currentSpeedKmh = 28,
+  currentSpeedKmh = 26,
   legDistances = [],
   legDurations = [],
   options = {}
 ) {
   if (!stops || stops.length === 0) return null;
   const direction = options.direction === 'return' ? 'return' : 'onward';
+  const stopsAlreadyOrdered = Boolean(options.stopsAlreadyOrdered);
   const roadGeometry = Array.isArray(options.roadGeometry) ? options.roadGeometry : [];
-  const orderedStops = direction === 'return' ? stops.slice().reverse() : stops;
+  const prevStopIndex = Number.isFinite(options.previousStopIndex) ? options.previousStopIndex : 0;
+  const nowMs = options.now instanceof Date ? options.now.getTime() : Date.now();
+  const smoothedSpeed = computeSmoothedSpeedKmh(currentSpeedKmh, options.polylineHistory || []);
+
+  const orderedStops = stopsAlreadyOrdered
+    ? stops.slice()
+    : direction === 'return'
+    ? stops.slice().reverse()
+    : stops.slice();
 
   let minDistance = Infinity;
   let closestIndex = 0;
 
-  for (let i = 0; i < orderedStops.length; i += 1) {
+  // Prefer forward progress along the route to avoid oscillating between nearby opposite stops
+  const searchStart = Math.max(0, Math.min(prevStopIndex - 1, orderedStops.length - 1));
+  for (let i = searchStart; i < orderedStops.length; i += 1) {
     const s = orderedStops[i].stop || orderedStops[i];
     const coords = getEffectiveStopCoords(s, direction);
     if (coords) {
@@ -138,10 +240,27 @@ function determineNextStop(
     }
   }
 
-  // If bus is within 150m of closest stop and not at final destination, advance to next stop
+  // Fallback full scan if vehicle is unexpectedly far from forward window
+  if (minDistance > 2500 && searchStart > 0) {
+    for (let i = 0; i < orderedStops.length; i += 1) {
+      const s = orderedStops[i].stop || orderedStops[i];
+      const coords = getEffectiveStopCoords(s, direction);
+      if (coords) {
+        const dist = calculateDistanceMeters(currentLat, currentLng, coords.latitude, coords.longitude);
+        if (dist < minDistance) {
+          minDistance = dist;
+          closestIndex = i;
+        }
+      }
+    }
+  }
+
   let targetIndex = closestIndex;
   if (minDistance < 150 && closestIndex < orderedStops.length - 1) {
     targetIndex = closestIndex + 1;
+  }
+  if (prevStopIndex > targetIndex && minDistance > 350) {
+    targetIndex = Math.min(prevStopIndex, orderedStops.length - 1);
   }
 
   const target = orderedStops[targetIndex].stop || orderedStops[targetIndex];
@@ -155,15 +274,11 @@ function determineNextStop(
     targetCoords.longitude
   );
   let usedRoadGeometry = false;
+  const busGeom = roadGeometry.length >= 2 ? findNearestGeometryIndex(currentLat, currentLng, roadGeometry) : null;
 
-  if (roadGeometry.length >= 2) {
-    const busGeom = findNearestGeometryIndex(currentLat, currentLng, roadGeometry);
+  if (busGeom && busGeom.index >= 0 && busGeom.distanceMeters <= 1200) {
     const stopGeom = findNearestGeometryIndex(targetCoords.latitude, targetCoords.longitude, roadGeometry);
-    if (
-      busGeom.index >= 0 &&
-      stopGeom.index > busGeom.index &&
-      busGeom.distanceMeters <= 800
-    ) {
+    if (stopGeom.index > busGeom.index) {
       const gDist = geometryDistanceMeters(roadGeometry, busGeom.index, stopGeom.index);
       if (Number.isFinite(gDist) && gDist >= targetDist * 0.85) {
         targetDist = gDist;
@@ -172,10 +287,24 @@ function determineNextStop(
     }
   }
 
-  const etaMinutes = calculateEtaMinutes(targetDist, currentSpeedKmh, usedRoadGeometry);
+  // Blend instantaneous smoothed speed ETA with stored road leg duration ratio if available
+  const speedBasedEta = calculateEtaMinutes(targetDist, smoothedSpeed, usedRoadGeometry);
+  let etaMinutes = speedBasedEta;
+  const incomingLegIdx = targetIndex - 1;
+  if (
+    incomingLegIdx >= 0 &&
+    Number.isFinite(legDurations[incomingLegIdx]) &&
+    Number.isFinite(legDistances[incomingLegIdx]) &&
+    legDistances[incomingLegIdx] > 0
+  ) {
+    const ratio = Math.min(1.5, targetDist / legDistances[incomingLegIdx]);
+    const legScaledEta = Math.max(1, Math.round(legDurations[incomingLegIdx] * ratio));
+    etaMinutes = targetDist <= 80 ? 0 : Math.max(1, Math.round(0.55 * legScaledEta + 0.45 * speedBasedEta));
+  }
+
   const bearingToNext = calculateHeading(currentLat, currentLng, targetCoords.latitude, targetCoords.longitude);
 
-  // Build upcoming stops list with cumulative road ETA & distance
+  // Build cumulative road distance + ETA for EVERY upcoming stop independently
   const upcomingStops = [];
   let cumulativeDist = targetDist;
   let cumulativeEta = etaMinutes;
@@ -188,17 +317,35 @@ function determineNextStop(
     if (i > targetIndex) {
       const prevSt = orderedStops[i - 1].stop || orderedStops[i - 1];
       const prevCoords = getEffectiveStopCoords(prevSt, direction) || targetCoords;
-      const legIndex = direction === 'return' ? orderedStops.length - 1 - i : i - 1;
+      const legIndex = stopsAlreadyOrdered
+        ? i - 1
+        : direction === 'return'
+        ? orderedStops.length - 1 - i
+        : i - 1;
       const storedDist = legDistances[legIndex];
       const storedDur = legDurations[legIndex];
-      const legDist =
+
+      let legDist =
         Number.isFinite(storedDist) && storedDist > 0
           ? storedDist
           : calculateDistanceMeters(prevCoords.latitude, prevCoords.longitude, stCoords.latitude, stCoords.longitude);
+
+      // Refine using route geometry when legDistances are missing
+      if ((!Number.isFinite(storedDist) || storedDist <= 0) && roadGeometry.length >= 2) {
+        const pGeom = findNearestGeometryIndex(prevCoords.latitude, prevCoords.longitude, roadGeometry);
+        const cGeom = findNearestGeometryIndex(stCoords.latitude, stCoords.longitude, roadGeometry);
+        if (pGeom.index >= 0 && cGeom.index > pGeom.index) {
+          const gd = geometryDistanceMeters(roadGeometry, pGeom.index, cGeom.index);
+          if (Number.isFinite(gd) && gd > 0) legDist = gd;
+        }
+      }
+
+      const legSpeedEta = calculateEtaMinutes(legDist, smoothedSpeed, Number.isFinite(storedDist));
       const legEta =
         Number.isFinite(storedDur) && storedDur > 0
-          ? storedDur
-          : calculateEtaMinutes(legDist, currentSpeedKmh, Number.isFinite(storedDist));
+          ? Math.max(1, Math.round(0.65 * storedDur + 0.35 * legSpeedEta))
+          : legSpeedEta;
+
       cumulativeDist += legDist;
       cumulativeEta += legEta;
     }
@@ -210,9 +357,10 @@ function determineNextStop(
       area: st.area || '',
       latitude: stCoords.latitude,
       longitude: stCoords.longitude,
-      order: orderedStops[i].order ?? i + 1,
+      order: i + 1,
       distanceMeters: cumulativeDist,
       etaMinutes: cumulativeEta,
+      estimatedArrivalIso: new Date(nowMs + cumulativeEta * 60000).toISOString(),
       bearing: brng,
       directionLabel: headingToDirection(brng),
     });
@@ -223,10 +371,12 @@ function determineNextStop(
     name: target.name,
     latitude: targetCoords.latitude,
     longitude: targetCoords.longitude,
-    order: orderedStops[targetIndex].order ?? targetIndex + 1,
+    order: targetIndex + 1,
     currentStopIndex: targetIndex,
     distanceMeters: targetDist,
     etaMinutes,
+    estimatedArrivalIso: new Date(nowMs + etaMinutes * 60000).toISOString(),
+    smoothedSpeedKmh: smoothedSpeed,
     bearingToNext,
     directionToNext: headingToDirection(bearingToNext),
     isApproaching: targetDist < 500,
@@ -235,9 +385,13 @@ function determineNextStop(
 }
 
 module.exports = {
+  GPS_STALE_SECONDS,
+  GPS_OFFLINE_SECONDS,
   calculateDistanceMeters,
   calculateHeading,
   headingToDirection,
+  computeSmoothedSpeedKmh,
+  evaluateGpsStatus,
   calculateEtaMinutes,
   determineNextStop,
 };

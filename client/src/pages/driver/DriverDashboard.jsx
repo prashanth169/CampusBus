@@ -3,6 +3,7 @@ import { driverAPI, tripAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import { Link, useNavigate } from 'react-router-dom';
 import LoadingSpinner from '../../components/LoadingSpinner';
+import { getOrderedRouteSequence, getDefaultTravelDirection } from '../../utils/routeSequence';
 import {
   Bus,
   Radio,
@@ -99,7 +100,12 @@ export default function DriverDashboard() {
   const activeTrip = data?.activeTrip;
   const students = data?.students || [];
   const recentTrips = data?.recentTrips || [];
-  const routeStops = (route?.stops || []).slice().sort((a, b) => a.order - b.order);
+  const routeStopsRaw = (route?.stops || []).slice().sort((a, b) => a.order - b.order);
+  const travelDir = activeTrip
+    ? getDefaultTravelDirection(activeTrip)
+    : getDefaultTravelDirection(null);
+  const orderedRoute = getOrderedRouteSequence(route, travelDir, data?.college);
+  const routeStops = orderedRoute.stops.length > 0 ? orderedRoute.stops : routeStopsRaw;
   const nextStopObj = routeStops.find(
     (s) =>
       String(s.stop?._id) === String(activeTrip?.nextStop?.stopId) ||

@@ -5,6 +5,7 @@ const { authenticate, authorize } = require('../middleware/auth');
 
 // Public driver registration / access request
 router.post('/register', driverController.registerDriverRequest);
+router.post('/register/google', driverController.registerGoogleDriverRequest);
 
 // Driver portal
 router.get('/me/dashboard', authenticate, driverController.getMyDriverDashboard);

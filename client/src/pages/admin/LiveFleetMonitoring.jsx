@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { tripAPI, busAPI, routeAPI, collegeAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import { useAuth } from '../../context/AuthContext';
@@ -17,6 +17,8 @@ export default function LiveFleetMonitoring() {
   const [activeTrips, setActiveTrips] = useState([]);
   const [selectedBusId, setSelectedBusId] = useState('ALL');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshInFlightRef = useRef(false);
 
   useEffect(() => {
     if (isSuperAdmin) {
@@ -68,7 +70,13 @@ export default function LiveFleetMonitoring() {
     };
   }, [selectedCollegeId]);
 
-  const fetchFleet = async () => {
+  const fetchFleet = async (isManual = false) => {
+    const manualClick = isManual === true;
+    if (manualClick && refreshInFlightRef.current) return;
+    if (manualClick) {
+      refreshInFlightRef.current = true;
+      setRefreshing(true);
+    }
     try {
       const params = isSuperAdmin && selectedCollegeId ? { collegeId: selectedCollegeId } : {};
       const [busRes, routeRes, tripRes] = await Promise.all([
@@ -83,6 +91,10 @@ export default function LiveFleetMonitoring() {
       console.warn(e);
     } finally {
       setLoading(false);
+      if (manualClick) {
+        setRefreshing(false);
+        refreshInFlightRef.current = false;
+      }
     }
   };
 
@@ -135,11 +147,14 @@ export default function LiveFleetMonitoring() {
             {activeTrips.length} Active Trips
           </span>
           <button
-            onClick={fetchFleet}
-            className="p-2 rounded-xl border border-campus-border hover:bg-slate-50 transition text-campus-muted"
+            type="button"
+            onClick={() => fetchFleet(true)}
+            disabled={refreshing}
+            className="p-2 rounded-xl border border-campus-border hover:bg-slate-50 transition text-campus-muted disabled:opacity-60"
             title="Refresh Fleet"
+            aria-label="Refresh Fleet"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin text-campus-royal' : ''}`} />
           </button>
         </div>
       </div>
@@ -229,6 +244,7 @@ export default function LiveFleetMonitoring() {
             <UniversalMap
               routes={routes}
               buses={buses.filter((b) => b.status === 'on_trip' || b.deviceStatus === 'online')}
+              contextKey={`ALL:${selectedCollegeId}`}
               height="560px"
             />
           ) : (
@@ -241,6 +257,7 @@ export default function LiveFleetMonitoring() {
               routingError={selectedBus?.assignedRoute?.routingError || ''}
               busNumber={selectedBus?.busNumber || 'BUS'}
               nextStopName={activeTripForSelected?.nextStop?.name}
+              contextKey={selectedBusId}
               height="560px"
             />
           )}

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { stopAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import LocationPickerMap from '../../components/LocationPickerMap';
+import { smartFuzzyFilter } from '../../utils/fuzzySearch';
 import { MapPin, Plus, Search, Edit2, Trash2, X, CheckCircle2, Share2, AlertCircle } from 'lucide-react';
 
 export default function StopManagement() {
@@ -83,19 +84,22 @@ export default function StopManagement() {
     }
   };
 
-  const filtered = stops.filter((s) => {
-    if (scopeFilter === 'mine' && user?.collegeId) {
-      const ownerId = s.createdByCollege?._id || s.createdByCollege;
-      if (String(ownerId) !== String(user.collegeId)) return false;
-    }
-    const q = search.toLowerCase();
-    return (
-      s.name?.toLowerCase().includes(q) ||
-      s.area?.toLowerCase().includes(q) ||
-      s.address?.toLowerCase().includes(q) ||
-      s.createdByCollege?.collegeName?.toLowerCase().includes(q)
-    );
-  });
+  const filtered = smartFuzzyFilter(
+    stops.filter((s) => {
+      if (scopeFilter === 'mine' && user?.collegeId) {
+        const ownerId = s.createdByCollege?._id || s.createdByCollege;
+        return String(ownerId) === String(user.collegeId);
+      }
+      return true;
+    }),
+    search,
+    [
+      { name: 'name', weight: 2.2 },
+      { name: 'area', weight: 1.5 },
+      { name: 'address', weight: 1.1 },
+      { name: 'createdByCollege.collegeName', weight: 1 },
+    ]
+  );
 
   return (
     <div className="space-y-4 sm:space-y-6">

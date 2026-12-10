@@ -4,7 +4,9 @@ const Route = require('../models/Route');
 const Student = require('../models/Student');
 const Trip = require('../models/Trip');
 const College = require('../models/College');
-const { determineNextStop, headingToDirection } = require('../services/geoService');
+const { computeLiveTripProgress } = require('../services/tripProgressHelper');
+const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
+const { getLocalStartOfDay, evaluateDailyScheduleStatus } = require('../utils/scheduleUtils');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 /**
@@ -52,7 +54,7 @@ exports.getAllBuses = async (req, res) => {
     }
 
     let buses = await Bus.find(query)
-      .populate('collegeId', 'collegeName code location')
+      .populate('collegeId', 'collegeName code location latitude longitude')
       .populate({
         path: 'assignedDriver',
         populate: {
@@ -93,21 +95,16 @@ exports.getAllBuses = async (req, res) => {
     }
 
     if (search && search.trim()) {
-      const term = search.trim().toLowerCase();
-      buses = buses.filter(
-        (b) =>
-          b.busNumber?.toLowerCase().includes(term) ||
-          b.registrationNumber?.toLowerCase().includes(term) ||
-          b.collegeId?.collegeName?.toLowerCase().includes(term) ||
-          b.assignedRoute?.name?.toLowerCase().includes(term) ||
-          b.assignedRoute?.code?.toLowerCase().includes(term) ||
-          b.assignedRoute?.startingLocation?.toLowerCase().includes(term) ||
-          b.assignedRoute?.stops?.some(
-            (s) =>
-              s.stop?.name?.toLowerCase().includes(term) ||
-              s.stop?.area?.toLowerCase().includes(term)
-          )
-      );
+      buses = fuzzyFilterAndRank(buses, search.trim(), (b) => [
+        b.busNumber,
+        b.registrationNumber,
+        b.collegeId?.collegeName,
+        b.assignedRoute?.name,
+        b.assignedRoute?.code,
+        b.assignedRoute?.startingLocation,
+        b.assignedRoute?.destination,
+        ...(b.assignedRoute?.stops || []).flatMap((s) => [s.stop?.name, s.stop?.area]),
+      ]);
     }
 
     return res.status(200).json({
@@ -371,10 +368,12 @@ exports.deleteBus = async (req, res) => {
 exports.getBusLiveLocation = async (req, res) => {
   try {
     const isStudent = req.user?.role === 'student';
+    const requestedDirection = req.query?.direction || null;
+    const targetStopId = req.query?.stopId || null;
 
     const bus = await Bus.findById(req.params.id)
       .select('busNumber registrationNumber status currentLocation deviceStatus assignedDriver assignedRoute collegeId')
-      .populate('collegeId', 'collegeName code location')
+      .populate('collegeId', 'collegeName code location latitude longitude')
       .populate({
         path: 'assignedDriver',
         populate: { path: 'user', select: isStudent ? 'fullName' : 'fullName mobileNumber' },
@@ -399,45 +398,57 @@ exports.getBusLiveLocation = async (req, res) => {
       }
     }
 
-    const activeTrip = await Trip.findOne({
-      bus: bus._id,
-      status: { $in: ['in_progress', 'delayed'] },
-    }).select('status tripType nextStop currentStopIndex delayMinutes delayReason startTime');
+    const now = new Date();
+    const localStartOfDay = getLocalStartOfDay(now);
 
-    let upcomingStops = [];
-    let nextStopInfo = null;
-    let direction = null;
+    const [activeTrip, todayTrips] = await Promise.all([
+      Trip.findOne({
+        bus: bus._id,
+        status: { $in: ['in_progress', 'delayed'] },
+      }).select('status tripType nextStop currentStopIndex delayMinutes delayReason startTime polylineHistory'),
+      Trip.find({
+        bus: bus._id,
+        $or: [{ startTime: { $gte: localStartOfDay } }, { createdAt: { $gte: localStartOfDay } }],
+      })
+        .select('status tripType startTime endTime currentStopIndex')
+        .lean(),
+    ]);
+
     const loc = bus.currentLocation;
+    const progress = activeTrip
+      ? computeLiveTripProgress({
+          route: bus.assignedRoute?.toObject ? bus.assignedRoute.toObject() : bus.assignedRoute,
+          trip: activeTrip,
+          latitude: loc?.latitude,
+          longitude: loc?.longitude,
+          speed: loc?.speed,
+          heading: loc?.heading,
+          updatedAt: loc?.updatedAt,
+          college: bus.collegeId,
+          now,
+        })
+      : {
+          gpsStatus: 'offline',
+          gpsAgeSeconds: null,
+          etaReliable: false,
+          gpsMessage: 'Trip not active',
+          direction: null,
+          nextStopInfo: null,
+          upcomingStops: [],
+        };
 
-    if (loc && typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
-      direction = headingToDirection(loc.heading || 0);
-      if (bus.assignedRoute?.stops?.length > 0) {
-        const sortedStops = bus.assignedRoute.stops.slice().sort((a, b) => a.order - b.order);
-        const isReturn = activeTrip?.tripType === 'evening_drop';
-        nextStopInfo = determineNextStop(
-          loc.latitude,
-          loc.longitude,
-          sortedStops,
-          loc.speed || 28,
-          isReturn && bus.assignedRoute.returnLegDistances?.length
-            ? bus.assignedRoute.returnLegDistances
-            : bus.assignedRoute.legDistances || [],
-          isReturn && bus.assignedRoute.returnLegDurations?.length
-            ? bus.assignedRoute.returnLegDurations
-            : bus.assignedRoute.legDurations || [],
-          {
-            direction: isReturn ? 'return' : 'onward',
-            roadGeometry:
-              isReturn && bus.assignedRoute.returnRoadGeometry?.length
-                ? bus.assignedRoute.returnRoadGeometry
-                : bus.assignedRoute.roadGeometry || [],
-          }
-        );
-        if (nextStopInfo) {
-          upcomingStops = nextStopInfo.upcomingStops;
-        }
-      }
-    }
+    const scheduleStatus = bus.assignedRoute
+      ? evaluateDailyScheduleStatus({
+          route: bus.assignedRoute?.toObject ? bus.assignedRoute.toObject() : bus.assignedRoute,
+          todayTrips,
+          activeTrip,
+          targetStopId,
+          direction: requestedDirection,
+          now,
+        })
+      : null;
+
+    const showGpsCoords = Boolean(activeTrip && progress.gpsStatus !== 'offline' && typeof loc?.latitude === 'number');
 
     return res.status(200).json({
       success: true,
@@ -447,14 +458,20 @@ exports.getBusLiveLocation = async (req, res) => {
       registrationNumber: bus.registrationNumber,
       status: bus.status,
       tripStarted: Boolean(activeTrip),
-      deviceStatus: activeTrip ? bus.deviceStatus : 'offline',
-      location: activeTrip ? bus.currentLocation : null,
-      direction: activeTrip ? direction : null,
+      hasLiveGps: showGpsCoords,
+      gpsStatus: progress.gpsStatus,
+      gpsAgeSeconds: progress.gpsAgeSeconds,
+      gpsMessage: progress.gpsMessage,
+      etaReliable: Boolean(activeTrip && progress.etaReliable),
+      deviceStatus: showGpsCoords ? bus.deviceStatus : 'offline',
+      location: showGpsCoords ? bus.currentLocation : null,
+      direction: showGpsCoords ? progress.direction : null,
       driver: bus.assignedDriver,
       route: bus.assignedRoute,
       trip: activeTrip,
-      nextStopInfo: activeTrip ? nextStopInfo : null,
-      upcomingStops: activeTrip ? upcomingStops : [],
+      nextStopInfo: showGpsCoords ? progress.nextStopInfo : null,
+      upcomingStops: showGpsCoords ? progress.upcomingStops : [],
+      scheduleStatus,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

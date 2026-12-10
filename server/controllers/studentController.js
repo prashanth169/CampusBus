@@ -1,7 +1,13 @@
 const Student = require('../models/Student');
 const User = require('../models/User');
 const College = require('../models/College');
+const Bus = require('../models/Bus');
+const Route = require('../models/Route');
 const Trip = require('../models/Trip');
+const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
+const { getLocalStartOfDay, evaluateDailyScheduleStatus } = require('../utils/scheduleUtils');
+const { calculateStudentTravelEta } = require('../services/routingService');
+const { computeLiveTripProgress } = require('../services/tripProgressHelper');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 /**
@@ -32,15 +38,15 @@ exports.getAllStudents = async (req, res) => {
       .populate('assignedStop', 'name address')
       .sort({ createdAt: -1 });
 
-    if (search) {
-      const s = search.toLowerCase();
-      students = students.filter(
-        (st) =>
-          st.rollNumber?.toLowerCase().includes(s) ||
-          st.user?.fullName?.toLowerCase().includes(s) ||
-          st.user?.email?.toLowerCase().includes(s) ||
-          st.user?.mobileNumber?.includes(s)
-      );
+    if (search && search.trim()) {
+      students = fuzzyFilterAndRank(students, search.trim(), (st) => [
+        st.rollNumber,
+        st.user?.fullName,
+        st.user?.email,
+        st.user?.mobileNumber,
+        st.assignedBus?.busNumber,
+        st.assignedStop?.name,
+      ]);
     }
 
     return res.status(200).json({
@@ -294,7 +300,7 @@ exports.getMyStudentDashboard = async (req, res) => {
   try {
     let student = await Student.findOne({ user: req.user._id })
       .populate('user', 'fullName email mobileNumber avatar collegeName collegeId')
-      .populate('collegeId', 'collegeName code location address')
+      .populate('collegeId', 'collegeName code location address latitude longitude')
       .populate({
         path: 'assignedBus',
         populate: {
@@ -316,7 +322,7 @@ exports.getMyStudentDashboard = async (req, res) => {
       });
       student = await Student.findById(student._id)
         .populate('user', 'fullName email mobileNumber avatar collegeName collegeId')
-        .populate('collegeId', 'collegeName code location address');
+        .populate('collegeId', 'collegeName code location address latitude longitude');
     }
 
     if (!student) {
@@ -330,20 +336,60 @@ exports.getMyStudentDashboard = async (req, res) => {
       student.assignedRoute.stops.sort((a, b) => a.order - b.order);
     }
 
+    const now = new Date();
+    const localStartOfDay = getLocalStartOfDay(now);
+
     let activeTrip = null;
+    let todayTrips = [];
+    let progress = null;
+    let scheduleStatus = null;
+
     if (student.assignedBus) {
-      activeTrip = await Trip.findOne({
-        bus: student.assignedBus._id,
-        status: { $in: ['in_progress', 'delayed'] },
-      })
-        .populate({
-          path: 'driver',
-          populate: { path: 'user', select: 'fullName' },
+      [activeTrip, todayTrips] = await Promise.all([
+        Trip.findOne({
+          bus: student.assignedBus._id,
+          status: { $in: ['in_progress', 'delayed'] },
         })
-        .populate({
-          path: 'route',
-          populate: { path: 'stops.stop' },
+          .populate({
+            path: 'driver',
+            populate: { path: 'user', select: 'fullName' },
+          })
+          .populate({
+            path: 'route',
+            populate: { path: 'stops.stop' },
+          }),
+        Trip.find({
+          bus: student.assignedBus._id,
+          $or: [{ startTime: { $gte: localStartOfDay } }, { createdAt: { $gte: localStartOfDay } }],
+        })
+          .select('status tripType startTime endTime currentStopIndex')
+          .lean(),
+      ]);
+
+      const busLoc = student.assignedBus.currentLocation;
+      if (activeTrip && busLoc) {
+        progress = computeLiveTripProgress({
+          route: student.assignedRoute?.toObject ? student.assignedRoute.toObject() : student.assignedRoute,
+          trip: activeTrip,
+          latitude: busLoc.latitude,
+          longitude: busLoc.longitude,
+          speed: busLoc.speed,
+          heading: busLoc.heading,
+          updatedAt: busLoc.updatedAt,
+          college: student.collegeId,
+          now,
         });
+      }
+    }
+
+    if (student.assignedRoute) {
+      scheduleStatus = evaluateDailyScheduleStatus({
+        route: student.assignedRoute.toObject ? student.assignedRoute.toObject() : student.assignedRoute,
+        todayTrips,
+        activeTrip,
+        targetStopId: student.assignedStop?._id || null,
+        now,
+      });
     }
 
     return res.status(200).json({
@@ -354,6 +400,9 @@ exports.getMyStudentDashboard = async (req, res) => {
       route: student.assignedRoute,
       assignedStop: student.assignedStop,
       activeTrip,
+      scheduleStatus,
+      gpsStatus: progress?.gpsStatus || (activeTrip ? 'offline' : 'offline'),
+      upcomingStops: progress?.upcomingStops || [],
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -478,6 +527,48 @@ exports.updateMyProfile = async (req, res) => {
       },
       student: populated,
     });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Calculate real street route & ETA from student's current GPS position to target stop
+ * for Walking, Bike, or Car travel mode.
+ * POST /api/students/me/travel-eta
+ */
+exports.getMyTravelEta = async (req, res) => {
+  try {
+    const { originLat, originLng, destLat, destLng, mode = 'walking' } = req.body;
+    const oLat = Number(originLat);
+    const oLng = Number(originLng);
+    const dLat = Number(destLat);
+    const dLng = Number(destLng);
+
+    if (!Number.isFinite(oLat) || !Number.isFinite(oLng) || !Number.isFinite(dLat) || !Number.isFinite(dLng)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid student GPS coordinates and stop coordinates are required.',
+      });
+    }
+
+    const result = await calculateStudentTravelEta({
+      originLat: oLat,
+      originLng: oLng,
+      destLat: dLat,
+      destLng: dLng,
+      mode,
+    });
+
+    if (!result.success) {
+      return res.status(503).json({
+        success: false,
+        message: result.error,
+        googleMapsUrl: result.googleMapsUrl,
+      });
+    }
+
+    return res.status(200).json(result);
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
