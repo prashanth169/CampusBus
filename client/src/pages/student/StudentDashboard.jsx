@@ -1147,18 +1147,61 @@ export default function StudentDashboard() {
         {geoStatus === 'granted' && !modeLoading && departureRecommendation && (
           <div className="space-y-3">
             {departureRecommendation.busDeparted ? (
-              <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-                  <span>
-                    Bus Already Departed — Today&apos;s{' '}
-                    {effectiveDirection === 'college_to_stops' ? 'evening' : 'morning'} scheduled trip at{' '}
-                    {formatClock(departureRecommendation.busArrivalDate)} has already left.
-                    {effectiveDirection === 'stops_to_college'
-                      ? ' Switch to College → Stops if checking the evening return schedule.'
-                      : ' Schedule resets automatically tomorrow.'}
-                  </span>
+              <div className="space-y-3">
+                <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                    <span>
+                      Bus Already Departed — Today&apos;s{' '}
+                      {schedulePeriod === 'evening' ? 'evening' : 'morning'} scheduled trip at{' '}
+                      {formatClock(departureRecommendation.busArrivalDate)} has already left.
+                      {schedulePeriod === 'morning'
+                        ? ' Switch to Evening above if checking the evening return schedule.'
+                        : ' Select an upcoming date in the 7-day calendar above.'}
+                    </span>
+                  </div>
                 </div>
+
+                {Number.isFinite(departureRecommendation.travelMeters) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <div className="p-3 rounded-xl bg-white border border-campus-border">
+                      <span className="text-[11px] text-campus-muted block">
+                        {activeTravelModeObj.label} Distance to Stop
+                      </span>
+                      <span className="font-bold text-sm text-campus-navy block mt-0.5">
+                        {formatDistance(departureRecommendation.travelMeters)}
+                      </span>
+                      <span className="text-[10px] text-campus-muted truncate block">{targetStop?.name}</span>
+                    </div>
+                    <div className="p-3 rounded-xl bg-white border border-campus-border">
+                      <span className="text-[11px] text-campus-muted block">
+                        {activeTravelModeObj.label} Travel Time
+                      </span>
+                      <span className="font-bold text-sm text-campus-navy block mt-0.5">
+                        {departureRecommendation.travelMinutes ? `${departureRecommendation.travelMinutes} mins` : '—'}
+                      </span>
+                      <span className="text-[10px] text-campus-teal font-semibold block truncate">
+                        {modeRouteData?.trafficAware
+                          ? 'Google Traffic ETA'
+                          : modeRouteData?.provider?.includes('osrm')
+                          ? 'Street Network Route'
+                          : 'Mode ETA'}
+                      </span>
+                    </div>
+                    {modeRouteData?.googleMapsUrl && (
+                      <div className="p-3 rounded-xl bg-white border border-campus-border flex items-center justify-center">
+                        <a
+                          href={modeRouteData.googleMapsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-xs font-bold text-campus-royal hover:underline inline-flex items-center gap-1.5"
+                        >
+                          Check in Google Maps <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             ) : (
               <>

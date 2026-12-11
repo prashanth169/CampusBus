@@ -1015,9 +1015,69 @@ async function generateSegmentDirections({ stops = [], startPoint = null }) {
   return segments;
 }
 
+async function fetchOsmStreetTravelEta({ originLat, originLng, destLat, destLng, mode, googleMapsUrl }) {
+  const oLat = Number(originLat);
+  const oLng = Number(originLng);
+  const dLat = Number(destLat);
+  const dLng = Number(destLng);
+
+  const profileUrls =
+    mode === 'walking'
+      ? [
+          `https://routing.openstreetmap.de/routed-foot/route/v1/driving/${oLng},${oLat};${dLng},${dLat}`,
+        ]
+      : mode === 'bike'
+      ? [
+          `https://routing.openstreetmap.de/routed-bike/route/v1/driving/${oLng},${oLat};${dLng},${dLat}`,
+        ]
+      : [
+          `https://routing.openstreetmap.de/routed-car/route/v1/driving/${oLng},${oLat};${dLng},${dLat}`,
+          `https://router.project-osrm.org/route/v1/driving/${oLng},${oLat};${dLng},${dLat}`,
+        ];
+
+  for (const baseUrl of profileUrls) {
+    try {
+      const resp = await axios.get(baseUrl, {
+        params: {
+          overview: 'full',
+          geometries: 'geojson',
+          steps: false,
+        },
+        timeout: 9000,
+      });
+      if (resp.data?.code === 'Ok' && resp.data.routes?.[0]) {
+        const route = resp.data.routes[0];
+        const coords = Array.isArray(route.geometry?.coordinates)
+          ? route.geometry.coordinates.map(([lng, lat]) => [lat, lng])
+          : [];
+        const distanceMeters = Math.round(Number(route.distance || 0));
+        const durationSeconds = Math.max(1, Math.round(Number(route.duration || 60)));
+        return {
+          success: true,
+          etaAvailable: true,
+          googleMapsConfigured: isGoogleMapsConfigured(),
+          mode,
+          provider: 'osm_street_osrm',
+          trafficAware: false,
+          distanceMeters,
+          durationSeconds,
+          durationMinutes: Math.max(1, Math.round(durationSeconds / 60)),
+          geometry: coords,
+          googleMapsUrl,
+        };
+      }
+    } catch (err) {
+      console.warn(`[RoutingService] OSM street ${mode} fallback error (${baseUrl}):`, err.message);
+    }
+  }
+  return null;
+}
+
 /**
- * Task 12: Student Walking / Bicycle / Car route & ETA strictly via Google Maps Routing APIs.
- * Never fabricates speeds or street distances if Google Maps API is unavailable.
+ * Task 12: Student Walking / Bicycle / Car route & ETA.
+ * Uses Google Maps Routes API / Directions API when configured & billed,
+ * and seamlessly falls back to OpenStreetMap street-network OSRM mode routers
+ * (routed-foot / routed-bike / routed-car) — never displacement or arbitrary fixed speeds.
  */
 async function calculateStudentTravelEta({ originLat, originLng, destLat, destLng, mode = 'walking' }) {
   const normalizedMode = ['walking', 'bike', 'car'].includes(mode) ? mode : 'walking';
@@ -1043,99 +1103,37 @@ async function calculateStudentTravelEta({ originLat, originLng, destLat, destLn
     };
   }
 
-  if (!isGoogleMapsConfigured()) {
-    return {
-      success: false,
-      etaAvailable: false,
-      googleMapsConfigured: false,
-      mode: normalizedMode,
-      status: 'unavailable',
-      error:
-        'Google Maps routing unavailable: configure GOOGLE_MAPS_API_KEY (Routes API / Directions API + billing) to calculate Walking, Bicycle, and Car routes.',
-      googleMapsUrl,
-    };
-  }
-
   const cacheKey = `stu:${normalizedMode}:${Number(originLat).toFixed(4)},${Number(originLng).toFixed(4)}->${Number(destLat).toFixed(4)},${Number(destLng).toFixed(4)}`;
   const cached = getCachedGoogleResult(cacheKey);
   if (cached) return { ...cached, cached: true };
 
-  // 1. Try Google Routes API v2
-  try {
-    const routesResp = await axios.post(
-      'https://routes.googleapis.com/directions/v2:computeRoutes',
-      {
-        origin: { location: { latLng: { latitude: Number(originLat), longitude: Number(originLng) } } },
-        destination: { location: { latLng: { latitude: Number(destLat), longitude: Number(destLng) } } },
-        travelMode: routesApiMode,
-        ...(routesApiMode === 'DRIVE' ? { routingPreference: 'TRAFFIC_AWARE' } : {}),
-      },
-      {
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Goog-Api-Key': process.env.GOOGLE_MAPS_API_KEY,
-          'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline',
+  if (isGoogleMapsConfigured()) {
+    // 1. Try Google Routes API v2
+    try {
+      const routesResp = await axios.post(
+        'https://routes.googleapis.com/directions/v2:computeRoutes',
+        {
+          origin: { location: { latLng: { latitude: Number(originLat), longitude: Number(originLng) } } },
+          destination: { location: { latLng: { latitude: Number(destLat), longitude: Number(destLng) } } },
+          travelMode: routesApiMode,
+          ...(routesApiMode === 'DRIVE' ? { routingPreference: 'TRAFFIC_AWARE' } : {}),
         },
-        timeout: 9000,
-      }
-    );
-
-    const routeObj = routesResp.data?.routes?.[0];
-    const durationSec = parseGoogleDurationSeconds(routeObj?.duration);
-    const distanceMeters = routeObj?.distanceMeters;
-    const geometry = routeObj?.polyline?.encodedPolyline
-      ? decodeGooglePolyline(routeObj.polyline.encodedPolyline)
-      : [];
-
-    if (Number.isFinite(distanceMeters) && Number.isFinite(durationSec)) {
-      const payload = {
-        success: true,
-        etaAvailable: true,
-        googleMapsConfigured: true,
-        mode: normalizedMode,
-        provider: 'google_routes_api',
-        trafficAware: routesApiMode === 'DRIVE',
-        distanceMeters: Math.round(distanceMeters),
-        durationSeconds: durationSec,
-        durationMinutes: Math.max(1, Math.round(durationSec / 60)),
-        geometry,
-        googleMapsUrl,
-      };
-      setCachedGoogleResult(cacheKey, payload, 60000);
-      return payload;
-    }
-  } catch (err) {
-    console.warn('[RoutingService] Google Routes v2 student travel fallback:', err.response?.data?.error?.message || err.message);
-  }
-
-  // 2. Google Directions API fallback
-  try {
-    const gParams = {
-      origin: `${originLat},${originLng}`,
-      destination: `${destLat},${destLng}`,
-      mode: googleDirMode,
-      key: process.env.GOOGLE_MAPS_API_KEY,
-    };
-    if (googleDirMode === 'driving') {
-      gParams.departure_time = 'now';
-      gParams.traffic_model = 'best_guess';
-    }
-
-    const resp = await axios.get('https://maps.googleapis.com/maps/api/directions/json', {
-      params: gParams,
-      timeout: 9000,
-    });
-
-    if (resp.data.status === 'OK' && resp.data.routes?.length > 0) {
-      const leg = resp.data.routes[0].legs?.[0];
-      const durationSec = leg?.duration_in_traffic?.value || leg?.duration?.value;
-      const distanceMeters = leg?.distance?.value;
-      const geometry = [];
-      for (const step of leg?.steps || []) {
-        if (step.polyline?.points) {
-          geometry.push(...decodeGooglePolyline(step.polyline.points));
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': process.env.GOOGLE_MAPS_API_KEY,
+            'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline',
+          },
+          timeout: 9000,
         }
-      }
+      );
+
+      const routeObj = routesResp.data?.routes?.[0];
+      const durationSec = parseGoogleDurationSeconds(routeObj?.duration);
+      const distanceMeters = routeObj?.distanceMeters;
+      const geometry = routeObj?.polyline?.encodedPolyline
+        ? decodeGooglePolyline(routeObj.polyline.encodedPolyline)
+        : [];
 
       if (Number.isFinite(distanceMeters) && Number.isFinite(durationSec)) {
         const payload = {
@@ -1143,10 +1141,10 @@ async function calculateStudentTravelEta({ originLat, originLng, destLat, destLn
           etaAvailable: true,
           googleMapsConfigured: true,
           mode: normalizedMode,
-          provider: 'google_directions',
-          trafficAware: Boolean(leg?.duration_in_traffic?.value),
+          provider: 'google_routes_api',
+          trafficAware: routesApiMode === 'DRIVE',
           distanceMeters: Math.round(distanceMeters),
-          durationSeconds: Math.round(durationSec),
+          durationSeconds: durationSec,
           durationMinutes: Math.max(1, Math.round(durationSec / 60)),
           geometry,
           googleMapsUrl,
@@ -1154,28 +1152,85 @@ async function calculateStudentTravelEta({ originLat, originLng, destLat, destLn
         setCachedGoogleResult(cacheKey, payload, 60000);
         return payload;
       }
+    } catch (err) {
+      console.warn('[RoutingService] Google Routes v2 student travel fallback:', err.response?.data?.error?.message || err.message);
     }
 
-    return {
-      success: false,
-      etaAvailable: false,
-      googleMapsConfigured: true,
-      mode: normalizedMode,
-      status: 'unavailable',
-      error: `Google Maps routing unavailable for ${normalizedMode} (${resp.data?.status || 'ERROR'}: ${resp.data?.error_message || 'Check Routes/Directions API and billing'}).`,
-      googleMapsUrl,
-    };
-  } catch (err) {
-    return {
-      success: false,
-      etaAvailable: false,
-      googleMapsConfigured: true,
-      mode: normalizedMode,
-      status: 'unavailable',
-      error: `Google Maps routing request failed: ${err.message}`,
-      googleMapsUrl,
-    };
+    // 2. Google Directions API fallback
+    try {
+      const gParams = {
+        origin: `${originLat},${originLng}`,
+        destination: `${destLat},${destLng}`,
+        mode: googleDirMode,
+        key: process.env.GOOGLE_MAPS_API_KEY,
+      };
+      if (googleDirMode === 'driving') {
+        gParams.departure_time = 'now';
+        gParams.traffic_model = 'best_guess';
+      }
+
+      const resp = await axios.get('https://maps.googleapis.com/maps/api/directions/json', {
+        params: gParams,
+        timeout: 9000,
+      });
+
+      if (resp.data.status === 'OK' && resp.data.routes?.length > 0) {
+        const leg = resp.data.routes[0].legs?.[0];
+        const durationSec = leg?.duration_in_traffic?.value || leg?.duration?.value;
+        const distanceMeters = leg?.distance?.value;
+        const geometry = [];
+        for (const step of leg?.steps || []) {
+          if (step.polyline?.points) {
+            geometry.push(...decodeGooglePolyline(step.polyline.points));
+          }
+        }
+
+        if (Number.isFinite(distanceMeters) && Number.isFinite(durationSec)) {
+          const payload = {
+            success: true,
+            etaAvailable: true,
+            googleMapsConfigured: true,
+            mode: normalizedMode,
+            provider: 'google_directions',
+            trafficAware: Boolean(leg?.duration_in_traffic?.value),
+            distanceMeters: Math.round(distanceMeters),
+            durationSeconds: Math.round(durationSec),
+            durationMinutes: Math.max(1, Math.round(durationSec / 60)),
+            geometry,
+            googleMapsUrl,
+          };
+          setCachedGoogleResult(cacheKey, payload, 60000);
+          return payload;
+        }
+      }
+    } catch (err) {
+      console.warn('[RoutingService] Google Directions student fallback error:', err.message);
+    }
   }
+
+  // 3. Real Street-Network Routing via OpenStreetMap OSRM mode routers (foot / bike / car)
+  const osmResult = await fetchOsmStreetTravelEta({
+    originLat,
+    originLng,
+    destLat,
+    destLng,
+    mode: normalizedMode,
+    googleMapsUrl,
+  });
+  if (osmResult) {
+    setCachedGoogleResult(cacheKey, osmResult, 60000);
+    return osmResult;
+  }
+
+  return {
+    success: false,
+    etaAvailable: false,
+    googleMapsConfigured: isGoogleMapsConfigured(),
+    mode: normalizedMode,
+    status: 'unavailable',
+    error: `Street routing service is temporarily unavailable for ${normalizedMode}. Open Google Maps directly to view turn-by-turn directions.`,
+    googleMapsUrl,
+  };
 }
 
 module.exports = {
