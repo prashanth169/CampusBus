@@ -47,7 +47,6 @@ export default function LiveBusTracking() {
 
   const [selectedBusId, setSelectedBusId] = useState(initialBusParam || null);
   const [selectedStopId, setSelectedStopId] = useState(null);
-  const [viewDirection, setViewDirection] = useState(() => getDefaultTravelDirection(null));
 
   const [liveData, setLiveData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -87,6 +86,11 @@ export default function LiveBusTracking() {
           hasLiveGps: true,
           gpsStatus: loc.gpsStatus || 'live',
           etaReliable: loc.etaReliable !== false,
+          etaAvailable: Boolean(loc.etaAvailable),
+          etaMessage: loc.etaMessage || prev.etaMessage || null,
+          passedStopIds: loc.passedStopIds || prev.passedStopIds || [],
+          tripDirection: loc.travelDirection || prev.tripDirection,
+          customStops: loc.customStops || prev.customStops || [],
           deviceStatus: 'online',
           status: 'on_trip',
           location: {
@@ -101,6 +105,8 @@ export default function LiveBusTracking() {
           trip: {
             ...(prev.trip || {}),
             status: loc.status || 'in_progress',
+            direction: loc.travelDirection || prev.trip?.direction,
+            customStops: loc.customStops || prev.trip?.customStops,
             nextStop: loc.nextStop || prev.trip?.nextStop,
             currentStopIndex: loc.currentStopIndex || prev.trip?.currentStopIndex,
             delayMinutes: loc.delayMinutes ?? prev.trip?.delayMinutes,
@@ -136,6 +142,8 @@ export default function LiveBusTracking() {
     socket.on('bus_location_update', handleLocationUpdate);
     socket.on('trip_started', handleTripEvent);
     socket.on('trip_completed', handleTripEvent);
+    socket.on('trip_cancelled', handleTripEvent);
+    socket.on('trip_route_updated', handleTripEvent);
     socket.on('trip_delayed', handleDelay);
     socket.on('bus_approaching_stop', handleApproaching);
 
@@ -150,11 +158,13 @@ export default function LiveBusTracking() {
       socket.off('bus_location_update', handleLocationUpdate);
       socket.off('trip_started', handleTripEvent);
       socket.off('trip_completed', handleTripEvent);
+      socket.off('trip_cancelled', handleTripEvent);
+      socket.off('trip_route_updated', handleTripEvent);
       socket.off('trip_delayed', handleDelay);
       socket.off('bus_approaching_stop', handleApproaching);
       clearInterval(pollInterval);
     };
-  }, [selectedBusId, viewDirection, selectedStopId]);
+  }, [selectedBusId, selectedStopId]);
 
   const loadInitialData = async () => {
     try {
@@ -235,16 +245,10 @@ export default function LiveBusTracking() {
   const fetchBusLiveStatus = async (busId) => {
     try {
       const res = await busAPI.getLiveLocation(busId, {
-        direction: viewDirection,
         stopId: selectedStopId || undefined,
       });
       if (res.data.success) {
         setLiveData(res.data);
-        if (res.data.trip?.tripType === 'evening_drop') {
-          setViewDirection('college_to_stops');
-        } else if (res.data.trip?.tripType === 'morning_pickup') {
-          setViewDirection('stops_to_college');
-        }
       }
     } catch (e) {
       console.warn('Error fetching live location:', e);
@@ -330,14 +334,30 @@ export default function LiveBusTracking() {
   const route = liveData?.route;
   const trip = liveData?.trip;
   const isLiveTrip = Boolean(liveData?.tripStarted || (trip && ['in_progress', 'delayed'].includes(trip.status)));
-  const effectiveDirection = isLiveTrip
-    ? trip?.tripType === 'evening_drop'
+  const effectiveDirection =
+    liveData?.tripDirection ||
+    trip?.direction ||
+    (trip?.tripType === 'evening_drop'
       ? 'college_to_stops'
-      : 'stops_to_college'
-    : viewDirection;
+      : liveData?.scheduleStatus?.travelDirection || getDefaultTravelDirection(trip));
 
   const orderedRoute = getOrderedRouteSequence(route, effectiveDirection, liveData?.college);
-  const stops = orderedRoute.stops;
+  const activeCustomStops =
+    isLiveTrip && Array.isArray(liveData?.customStops) && liveData.customStops.length >= 2
+      ? liveData.customStops.map((cs, i) => ({
+          order: i + 1,
+          stop: {
+            _id: cs.stop || `custom_${i}`,
+            name: cs.name,
+            area: cs.area || '',
+            latitude: cs.latitude,
+            longitude: cs.longitude,
+          },
+        }))
+      : null;
+  const stops = activeCustomStops || orderedRoute.stops;
+  const etaAvailable = Boolean(liveData?.etaAvailable);
+  const passedStopIdSet = new Set((liveData?.passedStopIds || []).map(String));
 
   const loc = isLiveTrip ? liveData?.location : null;
   const gpsStatus = liveData?.gpsStatus || (isLiveTrip ? 'offline' : 'offline');
@@ -378,32 +398,9 @@ export default function LiveBusTracking() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs self-end sm:self-center">
-          {!isLiveTrip && (
-            <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-semibold">
-              <button
-                type="button"
-                onClick={() => setViewDirection('stops_to_college')}
-                className={`px-2.5 py-1 rounded-lg transition ${
-                  effectiveDirection === 'stops_to_college'
-                    ? 'bg-white text-campus-navy shadow-xs font-bold'
-                    : 'text-campus-muted'
-                }`}
-              >
-                Stops → College
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewDirection('college_to_stops')}
-                className={`px-2.5 py-1 rounded-lg transition ${
-                  effectiveDirection === 'college_to_stops'
-                    ? 'bg-white text-campus-navy shadow-xs font-bold'
-                    : 'text-campus-muted'
-                }`}
-              >
-                College → Stops
-              </button>
-            </div>
-          )}
+          <span className="px-2.5 py-1 rounded-full bg-slate-100 text-campus-navy border border-campus-border font-semibold">
+            {effectiveDirection === 'college_to_stops' ? 'College → End Stop' : 'End Stop → College'}
+          </span>
 
           {busDepartedToday ? (
             <span className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 rounded-full font-bold">
@@ -632,7 +629,7 @@ export default function LiveBusTracking() {
                       {loc.latitude.toFixed(4)}, {loc.longitude.toFixed(4)}
                     </span>
                     <span className="text-[11px] text-campus-teal font-semibold block">
-                      {formatHeading(loc.heading)} • {Math.round(loc.speed || 0)} km/h
+                      {formatHeading(loc.heading)}
                     </span>
                   </>
                 ) : (
@@ -653,9 +650,11 @@ export default function LiveBusTracking() {
                     ? 'GPS Signal Outdated'
                     : 'Not On Active Trip'}
                 </span>
-                <span className="text-[11px] text-campus-teal font-semibold block">
+                <span className="text-[11px] text-campus-teal font-semibold block truncate">
                   {hasRealGps && trip?.nextStop
-                    ? `ETA: ${trip.nextStop.etaMinutes} min (${formatDistance(trip.nextStop.distanceMeters)})`
+                    ? etaAvailable && Number.isFinite(trip.nextStop.etaMinutes)
+                      ? `Google ETA: ${trip.nextStop.etaMinutes} min (${formatDistance(trip.nextStop.distanceMeters)})`
+                      : liveData?.etaMessage || 'Google Maps ETA unavailable'
                     : `Driver: ${liveData?.driver?.user?.fullName || 'Assigned'}`}
                 </span>
               </div>
@@ -687,7 +686,7 @@ export default function LiveBusTracking() {
                       </option>
                     ))}
                   </select>
-                  {selectedStopEntry && hasRealGps && (
+                  {selectedStopEntry && hasRealGps && etaAvailable && Number.isFinite(selectedStopEntry.etaMinutes) && (
                     <span className="px-2 py-0.5 rounded bg-teal-50 text-campus-teal font-bold text-[11px]">
                       {formatDistance(selectedStopEntry.distanceMeters)} • ~{selectedStopEntry.etaMinutes} min
                     </span>
@@ -732,7 +731,8 @@ export default function LiveBusTracking() {
                 const st = s.stop;
                 if (!st) return null;
                 const order = s.order || idx + 1;
-                const isCompleted = hasRealGps && currentStopOrder > 0 && order < currentStopOrder;
+                const isCompleted =
+                  hasRealGps && (passedStopIdSet.has(String(st._id)) || (currentStopOrder > 0 && order < currentStopOrder));
                 const isNext = hasRealGps && trip?.nextStop?.name === st.name;
                 const upcomingInfo = upcomingStops.find((u) => String(u.stopId) === String(st._id));
 
@@ -768,12 +768,18 @@ export default function LiveBusTracking() {
                     </div>
                     {upcomingInfo && hasRealGps && (
                       <div className="text-[11px] text-campus-royal font-semibold mt-1">
-                        ETA: {upcomingInfo.etaMinutes} min (
-                        {new Date(upcomingInfo.estimatedArrivalIso).toLocaleTimeString([], {
-                          hour: 'numeric',
-                          minute: '2-digit',
-                        })}
-                        ) • {formatDistance(upcomingInfo.distanceMeters)}
+                        {etaAvailable && Number.isFinite(upcomingInfo.etaMinutes) ? (
+                          <>
+                            ETA: {upcomingInfo.etaMinutes} min (
+                            {new Date(upcomingInfo.estimatedArrivalIso).toLocaleTimeString([], {
+                              hour: 'numeric',
+                              minute: '2-digit',
+                            })}
+                            ) • {formatDistance(upcomingInfo.distanceMeters)}
+                          </>
+                        ) : (
+                          <span className="text-amber-700">{liveData?.etaMessage || 'Live Google ETA unavailable'}</span>
+                        )}
                       </div>
                     )}
                   </div>

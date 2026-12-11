@@ -1,7 +1,6 @@
 /**
- * Timezone-safe daily schedule & directional route sequence helpers.
- * Uses configured APP_TIMEZONE (default Asia/Kolkata) and never promotes today's
- * departed bus onto tomorrow's schedule.
+ * Timezone-safe daily schedule, 7-day calendar strip, and directional route sequence helpers.
+ * Uses configured APP_TIMEZONE (default Asia/Kolkata) strictly.
  */
 
 const { calculateDistanceMeters } = require('../services/geoService');
@@ -17,6 +16,7 @@ function getLocalDateParts(now = new Date(), timeZone = DEFAULT_TIMEZONE) {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
+    weekday: 'short',
     hour12: false,
   });
 
@@ -33,6 +33,7 @@ function getLocalDateParts(now = new Date(), timeZone = DEFAULT_TIMEZONE) {
   if (hour === 24) hour = 0;
   const minute = Number(map.minute);
   const second = Number(map.second);
+  const weekdayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 
   return {
     year,
@@ -41,23 +42,19 @@ function getLocalDateParts(now = new Date(), timeZone = DEFAULT_TIMEZONE) {
     hour,
     minute,
     second,
+    weekdayShort: map.weekday || '',
+    dayOfWeek: weekdayMap[map.weekday] ?? new Date(year, month - 1, day).getDay(),
     dateKey: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
     minutesSinceMidnight: hour * 60 + minute,
   };
 }
 
-/**
- * Determine timezone offset (in minutes east of UTC) at a given Date
- */
 function getTimeZoneOffsetMinutes(date = new Date(), timeZone = DEFAULT_TIMEZONE) {
   const utcDate = new Date(date.toLocaleString('en-US', { timeZone: 'UTC' }));
   const tzDate = new Date(date.toLocaleString('en-US', { timeZone }));
   return Math.round((tzDate.getTime() - utcDate.getTime()) / 60000);
 }
 
-/**
- * Convert local calendar date + HH:MM in configured timezone to UTC Date
- */
 function localWallTimeToDate(now = new Date(), hours = 0, minutes = 0, seconds = 0, timeZone = DEFAULT_TIMEZONE) {
   const parts = getLocalDateParts(now, timeZone);
   const offsetMin = getTimeZoneOffsetMinutes(now, timeZone);
@@ -68,6 +65,39 @@ function localWallTimeToDate(now = new Date(), hours = 0, minutes = 0, seconds =
 
 function getLocalStartOfDay(now = new Date(), timeZone = DEFAULT_TIMEZONE) {
   return localWallTimeToDate(now, 0, 0, 0, timeZone);
+}
+
+/**
+ * Return today + next 6 days in configured Indian local timezone (Asia/Kolkata)
+ */
+function getNextSevenDates(now = new Date(), timeZone = DEFAULT_TIMEZONE) {
+  const todayStart = getLocalStartOfDay(now, timeZone);
+  const days = [];
+  for (let i = 0; i < 7; i += 1) {
+    const dt = new Date(todayStart.getTime() + i * 86400000 + 6 * 3600000); // safely mid-morning of each IST day
+    const parts = getLocalDateParts(dt, timeZone);
+    days.push({
+      dateKey: parts.dateKey,
+      dayNumber: parts.day,
+      month: parts.month,
+      year: parts.year,
+      weekdayShort: parts.weekdayShort,
+      dayOfWeek: parts.dayOfWeek,
+      isToday: i === 0,
+      label: i === 0 ? 'Today' : parts.weekdayShort,
+    });
+  }
+  return days;
+}
+
+function formatMinutesTo12h(totalMinutes) {
+  const mins = Math.max(0, Math.min(1439, Math.round(Number(totalMinutes) || 0)));
+  const h24 = Math.floor(mins / 60);
+  const m = mins % 60;
+  const meridiem = h24 >= 12 ? 'PM' : 'AM';
+  let h12 = h24 % 12;
+  if (h12 === 0) h12 = 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${meridiem}`;
 }
 
 function parseClockTimeMinutes(timeStr) {
@@ -83,9 +113,10 @@ function parseClockTimeMinutes(timeStr) {
 }
 
 function parseScheduleDateToday(timeStr, offsetMinutes = 0, now = new Date(), timeZone = DEFAULT_TIMEZONE) {
-  const baseMins = parseClockTimeMinutes(timeStr);
+  const baseMins =
+    typeof timeStr === 'number' && Number.isFinite(timeStr) ? timeStr : parseClockTimeMinutes(timeStr);
   if (baseMins === null) return null;
-  const totalMins = baseMins + (Number(offsetMinutes) || 0);
+  const totalMins = Math.max(0, Math.min(1439, baseMins + (Number(offsetMinutes) || 0)));
   const h = Math.floor(totalMins / 60);
   const m = totalMins % 60;
   return localWallTimeToDate(now, h, m, 0, timeZone);
@@ -125,12 +156,12 @@ function isCollegeStop(stopDoc, collegeObj, routeDoc) {
   return false;
 }
 
-/**
- * Inspect whether a route's stored array runs college_to_stops vs stops_to_college
- */
 function detectStoredRouteDirection(route, collegeObj = null) {
   const college = collegeObj || (typeof route?.collegeId === 'object' ? route.collegeId : null);
-  const stopsAsc = (route?.stops || []).slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const stopsAsc = (route?.stops || [])
+    .filter((s) => s && (s.stop || s.name))
+    .slice()
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   if (stopsAsc.length < 2) return 'stops_to_college';
 
   const firstStop = stopsAsc[0].stop || stopsAsc[0];
@@ -157,28 +188,27 @@ function detectStoredRouteDirection(route, collegeObj = null) {
   return 'stops_to_college';
 }
 
-/**
- * Return stops, geometry, and leg arrays ordered consistently for the requested travel direction:
- * 'stops_to_college' -> stops first, College final destination
- * 'college_to_stops' -> College first, stops in travel sequence
- */
 function getOrderedRouteSequence(route, travelDirection = 'stops_to_college', collegeObj = null) {
   if (!route) return { stops: [], roadGeometry: [], legDistances: [], legDurations: [], direction: 'onward' };
 
   const storedDirection = detectStoredRouteDirection(route, collegeObj);
-  const stopsAsc = (route.stops || []).slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const stopsAsc = (route.stops || [])
+    .filter((entry) => entry && entry.stop && typeof entry.stop === 'object')
+    .slice()
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   const needsReverse = travelDirection !== storedDirection;
 
   const baseGeom = Array.isArray(route.roadGeometry) ? route.roadGeometry : [];
-  const retGeom = Array.isArray(route.returnRoadGeometry) && route.returnRoadGeometry.length >= 2
-    ? route.returnRoadGeometry
-    : baseGeom.slice().reverse();
+  const retGeom =
+    Array.isArray(route.returnRoadGeometry) && route.returnRoadGeometry.length >= 2
+      ? route.returnRoadGeometry
+      : baseGeom.slice().reverse();
 
   const rawStops = needsReverse ? stopsAsc.slice().reverse() : stopsAsc;
   const totalStops = rawStops.length;
 
   const stops = rawStops.map((entry, idx) => {
-    const st = entry.stop || entry;
+    const st = entry.stop;
     const dirCoords =
       travelDirection === 'college_to_stops'
         ? st.returnCoordinates?.latitude
@@ -233,107 +263,121 @@ function getOrderedRouteSequence(route, travelDirection = 'stops_to_college', co
 }
 
 /**
- * Evaluate today's departure status for a route/bus/stop without rolling over to tomorrow.
+ * Evaluate today's departure status accurately without ever substituting tomorrow's schedule for today's departed bus.
  */
 function evaluateDailyScheduleStatus({
   route,
+  scheduleDoc = null,
   todayTrips = [],
   activeTrip = null,
   targetStopId = null,
-  direction = null, // optional override: 'stops_to_college' | 'college_to_stops'
+  direction = null,
+  period = null,
   now = new Date(),
   timeZone = DEFAULT_TIMEZONE,
 }) {
   const localParts = getLocalDateParts(now, timeZone);
 
-  // Determine effective period if caller did not explicitly choose
-  const eveningMins = parseClockTimeMinutes(route?.eveningDepartureTime) ?? 16 * 60 + 35;
-  const morningMins = parseClockTimeMinutes(route?.morningPickupTime) ?? 8 * 60;
-
   let activePeriod;
-  if (activeTrip) {
+  if (period === 'morning' || period === 'evening') {
+    activePeriod = period;
+  } else if (activeTrip) {
     activePeriod = activeTrip.tripType === 'evening_drop' ? 'evening' : 'morning';
   } else if (direction === 'college_to_stops') {
     activePeriod = 'evening';
   } else if (direction === 'stops_to_college') {
     activePeriod = 'morning';
   } else {
-    // Evening schedule window applies once closer to afternoon pickup (~12:30 PM+)
     activePeriod = localParts.minutesSinceMidnight >= 12 * 60 + 30 ? 'evening' : 'morning';
   }
 
-  const travelDirection = activePeriod === 'evening' ? 'college_to_stops' : 'stops_to_college';
+  const travelDirection =
+    scheduleDoc?.direction ||
+    (activePeriod === 'evening' ? 'college_to_stops' : 'stops_to_college');
+
   const seq = getOrderedRouteSequence(route, travelDirection);
 
-  let stopOffset = 0;
-  if (seq.stops.length > 0) {
+  let stopArrivalMins = null;
+  if (scheduleDoc?.stopTimings?.length > 0) {
+    const matched = targetStopId
+      ? scheduleDoc.stopTimings.find((st) => String(st.stop?._id || st.stop) === String(targetStopId))
+      : scheduleDoc.stopTimings[0];
+    if (matched && Number.isFinite(matched.arrivalMinutes)) {
+      stopArrivalMins = matched.arrivalMinutes;
+    }
+  }
+
+  const depMins = Number.isFinite(scheduleDoc?.departureMinutes)
+    ? scheduleDoc.departureMinutes
+    : parseClockTimeMinutes(
+        activePeriod === 'evening'
+          ? route?.eveningDepartureTime || '4:35 PM'
+          : route?.morningPickupTime || '8:00 AM'
+      );
+
+  if (stopArrivalMins === null) {
     const idx = targetStopId
       ? seq.stops.findIndex((s) => String(s.stop?._id || s.stop) === String(targetStopId))
       : 0;
     const safeIdx = idx >= 0 ? idx : 0;
-    stopOffset = seq.stops[safeIdx]?.scheduledTimeOffsetMinutes ?? safeIdx * 4;
-    // For reversed sequences where offsets were stored ascending, approximate cumulative leg durations if needed
+    let offset = seq.stops[safeIdx]?.scheduledTimeOffsetMinutes ?? safeIdx * 4;
     if (seq.needsReverse && Array.isArray(seq.legDurations) && seq.legDurations.length >= safeIdx && safeIdx > 0) {
-      stopOffset = seq.legDurations.slice(0, safeIdx).reduce((a, b) => a + (Number(b) || 0), 0);
+      offset = seq.legDurations.slice(0, safeIdx).reduce((a, b) => a + (Number(b) || 0), 0);
     } else if (seq.needsReverse) {
-      stopOffset = safeIdx * 4;
+      offset = safeIdx * 4;
     }
+    stopArrivalMins = depMins !== null ? Math.min(1439, depMins + offset) : null;
   }
 
-  const morningStopScheduledAt = parseScheduleDateToday(
-    route?.morningPickupTime || '8:00 AM',
-    activePeriod === 'morning' ? stopOffset : 0,
-    now,
-    timeZone
-  );
-  const eveningStopScheduledAt = parseScheduleDateToday(
-    route?.eveningDepartureTime || '4:35 PM',
-    activePeriod === 'evening' ? stopOffset : 0,
-    now,
-    timeZone
-  );
-  const morningRouteStartAt = parseScheduleDateToday(route?.morningPickupTime || '8:00 AM', 0, now, timeZone);
-  const eveningRouteStartAt = parseScheduleDateToday(route?.eveningDepartureTime || '4:35 PM', 0, now, timeZone);
+  const targetScheduledAt = stopArrivalMins !== null ? parseScheduleDateToday(stopArrivalMins, 0, now, timeZone) : null;
+  const routeScheduledStartAt = depMins !== null ? parseScheduleDateToday(depMins, 0, now, timeZone) : null;
 
-  const morningCompletedToday = todayTrips.some(
-    (t) => t.tripType === 'morning_pickup' && t.status === 'completed'
+  const expectedTripType = activePeriod === 'evening' ? 'evening_drop' : 'morning_pickup';
+  const completedTodayForPeriod = todayTrips.some(
+    (t) => t.tripType === expectedTripType && t.status === 'completed'
   );
-  const eveningCompletedToday = todayTrips.some(
-    (t) => t.tripType === 'evening_drop' && t.status === 'completed'
+  const cancelledTodayForPeriod = todayTrips.some(
+    (t) => t.tripType === expectedTripType && t.status === 'cancelled'
   );
 
-  const targetScheduledAt = activePeriod === 'evening' ? eveningStopScheduledAt : morningStopScheduledAt;
-  const routeScheduledStartAt = activePeriod === 'evening' ? eveningRouteStartAt : morningRouteStartAt;
-  const completedTodayForPeriod = activePeriod === 'evening' ? eveningCompletedToday : morningCompletedToday;
+  const periodActiveTrip =
+    activeTrip && activeTrip.tripType === expectedTripType ? activeTrip : null;
 
-  // Determine departure state for the selected period on TODAY's local calendar date
-  let status = 'scheduled';
-  let label = 'Scheduled Today';
+  let status = 'upcoming';
+  let label =
+    depMins !== null
+      ? `Bus will leave at ${formatMinutesTo12h(depMins)}`
+      : 'Scheduled Today';
   let busDeparted = false;
 
-  if (activeTrip && ['in_progress', 'delayed'].includes(activeTrip.status)) {
-    status = activeTrip.status;
-    label = activeTrip.status === 'delayed' ? `Delayed (+${activeTrip.delayMinutes || 0}m)` : 'Trip In Progress';
+  if (periodActiveTrip && ['in_progress', 'delayed'].includes(periodActiveTrip.status)) {
+    status = periodActiveTrip.status;
+    label =
+      periodActiveTrip.status === 'delayed'
+        ? `Delayed (+${periodActiveTrip.delayMinutes || 0}m)`
+        : 'Trip Started';
 
-    // Check if active bus has already passed the student's target stop
-    if (targetStopId && seq.stops.length > 0 && Number.isFinite(activeTrip.currentStopIndex)) {
+    if (targetStopId && seq.stops.length > 0 && Number.isFinite(periodActiveTrip.currentStopIndex)) {
       const targetOrderIdx = seq.stops.findIndex(
         (s) => String(s.stop?._id || s.stop) === String(targetStopId)
       );
-      if (targetOrderIdx >= 0 && activeTrip.currentStopIndex > targetOrderIdx) {
+      if (targetOrderIdx >= 0 && periodActiveTrip.currentStopIndex > targetOrderIdx + 1) {
         status = 'departed_stop';
-        label = 'Bus Already Departed';
+        label = 'Bus Left';
         busDeparted = true;
       }
     }
+  } else if (cancelledTodayForPeriod) {
+    status = 'cancelled';
+    label = 'Trip Cancelled Today';
+    busDeparted = true;
   } else if (completedTodayForPeriod) {
-    status = 'departed';
-    label = 'Bus Already Departed';
+    status = 'completed';
+    label = 'Bus Left';
     busDeparted = true;
   } else if (targetScheduledAt && now.getTime() > targetScheduledAt.getTime() + 2 * 60000) {
-    // Today's scheduled departure at this stop has already passed
     status = 'departed';
-    label = 'Bus Already Departed';
+    label = 'Bus Left';
     busDeparted = true;
   }
 
@@ -347,16 +391,10 @@ function evaluateDailyScheduleStatus({
     busDeparted,
     morningPickupTime: route?.morningPickupTime || '8:00 AM',
     eveningDepartureTime: route?.eveningDepartureTime || '4:35 PM',
-    morningRouteStartIso: morningRouteStartAt ? morningRouteStartAt.toISOString() : null,
-    eveningRouteStartIso: eveningRouteStartAt ? eveningRouteStartAt.toISOString() : null,
+    scheduledDepartureFormatted: depMins !== null ? formatMinutesTo12h(depMins) : '—',
+    scheduledStopArrivalFormatted: stopArrivalMins !== null ? formatMinutesTo12h(stopArrivalMins) : '—',
     scheduledRouteStartIso: routeScheduledStartAt ? routeScheduledStartAt.toISOString() : null,
     scheduledStopArrivalIso: targetScheduledAt ? targetScheduledAt.toISOString() : null,
-    morningDepartedToday:
-      morningCompletedToday ||
-      (morningStopScheduledAt && now.getTime() > morningStopScheduledAt.getTime() + 2 * 60000),
-    eveningDepartedToday:
-      eveningCompletedToday ||
-      (eveningStopScheduledAt && now.getTime() > eveningStopScheduledAt.getTime() + 2 * 60000),
     completedTodayCount: todayTrips.filter((t) => t.status === 'completed').length,
   };
 }
@@ -365,6 +403,8 @@ module.exports = {
   DEFAULT_TIMEZONE,
   getLocalDateParts,
   getLocalStartOfDay,
+  getNextSevenDates,
+  formatMinutesTo12h,
   parseClockTimeMinutes,
   parseScheduleDateToday,
   detectStoredRouteDirection,

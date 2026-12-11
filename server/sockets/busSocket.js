@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const { JWT_SECRET } = require('../middleware/auth');
 const Bus = require('../models/Bus');
 const Trip = require('../models/Trip');
@@ -72,6 +73,9 @@ module.exports = function initializeSockets(io) {
           busNumber: bus.busNumber,
           status: bus.status,
           tripStarted: Boolean(activeTrip),
+          direction: activeTrip?.direction || null,
+          customStops: activeTrip?.customStops || [],
+          routeSegments: activeTrip?.routeSegments || [],
           deviceStatus: activeTrip ? bus.deviceStatus : 'offline',
           location: activeTrip ? bus.currentLocation : null,
           driver: bus.assignedDriver,
@@ -137,21 +141,24 @@ module.exports = function initializeSockets(io) {
         let upcomingStops = [];
         let progress = null;
 
-        if (trip.route?.stops?.length > 0) {
-          progress = computeLiveTripProgress({
-            route: trip.route.toObject ? trip.route.toObject() : trip.route,
+        if (trip.route?.stops?.length > 0 || trip.customStops?.length > 0) {
+          progress = await computeLiveTripProgress({
+            route: trip.route?.toObject ? trip.route.toObject() : trip.route,
             trip,
             latitude: Number(latitude),
             longitude: Number(longitude),
             speed: Number(speed),
             heading: Number(heading),
             updatedAt: timestamp,
+            college: trip.route?.collegeId || null,
             now: timestamp,
           });
           const nextStopInfo = progress.nextStopInfo;
           if (nextStopInfo) {
             trip.nextStop = {
-              stopId: nextStopInfo.stopId,
+              stopId: mongoose.Types.ObjectId.isValid(String(nextStopInfo.stopId || ''))
+                ? nextStopInfo.stopId
+                : null,
               name: nextStopInfo.name,
               etaMinutes: nextStopInfo.etaMinutes,
               distanceMeters: nextStopInfo.distanceMeters,
@@ -203,13 +210,19 @@ module.exports = function initializeSockets(io) {
           speed: Number(speed),
           heading: Number(heading),
           direction: headingToDirection(Number(heading)),
+          travelDirection: trip.direction || progress?.travelDirection || null,
           accuracy: Number(accuracy),
           currentStopIndex: trip.currentStopIndex,
           nextStop,
           upcomingStops,
+          passedStopIds: progress?.passedStopIds || [],
+          customStops: trip.customStops || [],
+          routeSegments: trip.routeSegments || [],
           gpsStatus: progress?.gpsStatus || 'live',
           etaReliable: progress?.etaReliable !== false,
-          smoothedSpeedKmh: progress?.smoothedSpeedKmh || null,
+          etaAvailable: Boolean(progress?.etaAvailable),
+          etaMessage: progress?.etaMessage || null,
+          trafficAware: Boolean(progress?.trafficAware),
           delayMinutes: trip.delayMinutes,
           status: trip.status,
           timestamp,

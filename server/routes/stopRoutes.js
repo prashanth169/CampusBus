@@ -9,6 +9,8 @@ router.get('/', authenticate, stopController.getAllStops);
 
 // Admin-only operations
 router.post('/', authenticate, authorize('admin', 'superadmin'), stopController.createStop);
+router.post('/:id/propose-road-fix', authenticate, authorize('admin', 'superadmin'), stopController.proposeStopRoadFix);
+router.post('/:id/approve-road-fix', authenticate, authorize('admin', 'superadmin'), stopController.approveStopRoadFix);
 router.put('/:id', authenticate, authorize('admin', 'superadmin'), stopController.updateStop);
 router.delete('/:id', authenticate, authorize('admin', 'superadmin'), stopController.deleteStop);
 

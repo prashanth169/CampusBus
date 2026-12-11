@@ -98,6 +98,8 @@ export const stopAPI = {
   getAll: (params) => api.get('/stops', { params }),
   create: (data) => api.post('/stops', data),
   update: (id, data) => api.put(`/stops/${id}`, data),
+  proposeRoadFix: (id) => api.post(`/stops/${id}/propose-road-fix`),
+  approveRoadFix: (id, data) => api.post(`/stops/${id}/approve-road-fix`, data),
   delete: (id) => api.delete(`/stops/${id}`),
 };
 
@@ -129,12 +131,22 @@ export const driverAPI = {
 export const tripAPI = {
   start: (data) => api.post('/trips/start', data),
   updateLocation: (id, data) => api.post(`/trips/${id}/location`, data),
+  updateStops: (id, data) => api.put(`/trips/${id}/stops`, data),
+  cancel: (id, data) => api.post(`/trips/${id}/cancel`, data),
   reportDelay: (id, data) => api.post(`/trips/${id}/delay`, data),
   reportEmergency: (id, data) => api.post(`/trips/${id}/emergency`, data),
   complete: (id) => api.post(`/trips/${id}/complete`),
   getActive: (params) => api.get('/trips/active', { params }),
   getHistory: (params) => api.get('/trips/history', { params }),
   getById: (id) => api.get(`/trips/${id}`),
+};
+
+export const scheduleAPI = {
+  getAll: (params) => api.get('/schedules', { params }),
+  getDaily: (params) => api.get('/schedules/daily', { params }),
+  create: (data) => api.post('/schedules', data),
+  update: (id, data) => api.put(`/schedules/${id}`, data),
+  delete: (id) => api.delete(`/schedules/${id}`),
 };
 
 export const attendanceAPI = {
@@ -148,6 +160,11 @@ export const notificationAPI = {
   markAsRead: (id) => api.put(`/notifications/${id}/read`),
   markAllAsRead: () => api.put('/notifications/read-all'),
   broadcast: (data) => api.post('/notifications/broadcast', data),
+  getVapidPublicKey: () => api.get('/notifications/vapid-public-key'),
+  getPushStatus: () => api.get('/notifications/push/status'),
+  subscribePush: (data) => api.post('/notifications/push/subscribe', data),
+  updatePushPreferences: (data) => api.put('/notifications/push/preferences', data),
+  unsubscribePush: (data) => api.post('/notifications/push/unsubscribe', data),
 };
 
 export const analyticsAPI = {

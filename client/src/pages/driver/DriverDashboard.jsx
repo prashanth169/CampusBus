@@ -25,6 +25,9 @@ export default function DriverDashboard() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
+  const [selectedDirection, setSelectedDirection] = useState(() =>
+    new Date().getHours() >= 12 ? 'college_to_stops' : 'stops_to_college'
+  );
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -54,16 +57,18 @@ export default function DriverDashboard() {
     }
   };
 
-  const handleStartTrip = async (tripType = 'morning_pickup') => {
+  const handleStartTrip = async () => {
     if (!data?.bus?._id) {
       alert('No bus assigned to your account.');
       return;
     }
+    const tripType = selectedDirection === 'college_to_stops' ? 'evening_drop' : 'morning_pickup';
     setActionLoading(true);
     try {
       const res = await tripAPI.start({
         busId: data.bus._id,
         tripType,
+        direction: selectedDirection,
       });
       if (res.data.success) {
         fetchDriverDashboard();
@@ -100,12 +105,24 @@ export default function DriverDashboard() {
   const activeTrip = data?.activeTrip;
   const students = data?.students || [];
   const recentTrips = data?.recentTrips || [];
-  const routeStopsRaw = (route?.stops || []).slice().sort((a, b) => a.order - b.order);
   const travelDir = activeTrip
-    ? getDefaultTravelDirection(activeTrip)
-    : getDefaultTravelDirection(null);
+    ? activeTrip.direction || getDefaultTravelDirection(activeTrip)
+    : selectedDirection;
   const orderedRoute = getOrderedRouteSequence(route, travelDir, data?.college);
-  const routeStops = orderedRoute.stops.length > 0 ? orderedRoute.stops : routeStopsRaw;
+  const routeStops =
+    activeTrip?.customStops?.length >= 2
+      ? activeTrip.customStops.map((cs, idx) => ({
+          order: cs.order || idx + 1,
+          stop: {
+            _id: cs.stop || `custom_${idx}`,
+            name: cs.name,
+            latitude: cs.latitude,
+            longitude: cs.longitude,
+          },
+        }))
+      : orderedRoute.stops.length > 0
+      ? orderedRoute.stops
+      : routeStopsRaw;
   const nextStopObj = routeStops.find(
     (s) =>
       String(s.stop?._id) === String(activeTrip?.nextStop?.stopId) ||
@@ -144,20 +161,46 @@ export default function DriverDashboard() {
               </Link>
             </div>
           ) : (
-            <button
-              onClick={() => handleStartTrip('morning_pickup')}
-              disabled={actionLoading || !bus}
-              className="px-5 py-2.5 bg-campus-navy hover:bg-campus-royal text-white text-xs font-bold rounded-xl transition shadow-sm flex items-center gap-2 disabled:opacity-50"
-            >
-              {actionLoading ? (
-                <LoadingSpinner size="xs" color="white" inline label="Starting Trip..." />
-              ) : (
-                <>
-                  <Play className="w-4 h-4" />
-                  <span>Start Morning Trip</span>
-                </>
-              )}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-campus-border text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => setSelectedDirection('stops_to_college')}
+                  className={`px-3 py-1.5 rounded-lg transition ${
+                    selectedDirection === 'stops_to_college'
+                      ? 'bg-white text-campus-navy shadow-xs'
+                      : 'text-campus-muted'
+                  }`}
+                >
+                  End Stop → College
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedDirection('college_to_stops')}
+                  className={`px-3 py-1.5 rounded-lg transition ${
+                    selectedDirection === 'college_to_stops'
+                      ? 'bg-white text-campus-navy shadow-xs'
+                      : 'text-campus-muted'
+                  }`}
+                >
+                  College → End Stop
+                </button>
+              </div>
+              <button
+                onClick={handleStartTrip}
+                disabled={actionLoading || !bus}
+                className="px-5 py-2.5 bg-campus-navy hover:bg-campus-royal text-white text-xs font-bold rounded-xl transition shadow-sm flex items-center gap-2 disabled:opacity-50"
+              >
+                {actionLoading ? (
+                  <LoadingSpinner size="xs" color="white" inline label="Starting Trip..." />
+                ) : (
+                  <>
+                    <Play className="w-4 h-4" />
+                    <span>Start Trip</span>
+                  </>
+                )}
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -203,14 +246,14 @@ export default function DriverDashboard() {
             </div>
             <h2 className="text-lg font-bold text-white mt-1">Trip Active: {route?.name}</h2>
             <p className="text-xs text-slate-300">
-              Started: {new Date(activeTrip.startTime).toLocaleTimeString()} • Next Stop:{' '}
-              <strong>{activeTrip.nextStop?.name || 'Next Stop'}</strong> (
-              {activeTrip.nextStop?.distanceMeters !== undefined
-                ? activeTrip.nextStop.distanceMeters < 1000
-                  ? `${activeTrip.nextStop.distanceMeters} m`
-                  : `${(activeTrip.nextStop.distanceMeters / 1000).toFixed(1)} km`
-                : 'Calculating'}
-              , ETA ~{activeTrip.nextStop?.etaMinutes ?? 5} min)
+              Started: {new Date(activeTrip.startTime).toLocaleTimeString()} • Direction:{' '}
+              <strong>
+                {travelDir === 'college_to_stops' ? 'College → End Stop' : 'End Stop → College'}
+              </strong>{' '}
+              • Next Stop: <strong>{activeTrip.nextStop?.name || 'Next Stop'}</strong>
+              {activeTrip.nextStop?.etaMinutes !== null && activeTrip.nextStop?.etaMinutes !== undefined
+                ? ` (~${activeTrip.nextStop.etaMinutes} min)`
+                : ''}
             </p>
           </div>
 

@@ -3,6 +3,7 @@ const User = require('../models/User');
 const Student = require('../models/Student');
 const { sendEmail } = require('./emailService');
 const { sendSms } = require('./smsService');
+const { sendWebPushAlert } = require('./pushService');
 
 let socketIO = null;
 
@@ -14,6 +15,7 @@ const setSocketIO = (io) => {
  * Dispatch notification across channels (In-App, Email, SMS)
  */
 async function createAndSendNotification({
+  collegeId = null,
   title,
   message,
   type = 'announcement',
@@ -22,11 +24,15 @@ async function createAndSendNotification({
   targetUsers = [],
   busId = null,
   routeId = null,
-  channels = { inApp: true, email: false, sms: false },
+  dedupKey = null,
+  dedupTtlMs = 180000,
+  url = '/',
+  channels = { inApp: true, push: true, email: false, sms: false },
 }) {
   try {
     // 1. Persist notification in DB
     const notif = await Notification.create({
+      collegeId: collegeId || null,
       title,
       message,
       type,
@@ -35,7 +41,12 @@ async function createAndSendNotification({
       targetUsers,
       bus: busId,
       route: routeId,
-      deliveryChannels: channels,
+      deliveryChannels: {
+        inApp: channels.inApp !== false,
+        push: channels.push !== false,
+        email: Boolean(channels.email),
+        sms: Boolean(channels.sms),
+      },
     });
 
     // 2. Real-time emit via Socket.IO
@@ -92,7 +103,24 @@ async function createAndSendNotification({
       }
     }
 
-    // 4. SMS Dispatch if requested
+    // 4. Web Push Notification Dispatch
+    let pushSentCount = 0;
+    if (channels.push !== false) {
+      const pushRes = await sendWebPushAlert({
+        title,
+        message,
+        type,
+        targetRole,
+        targetUsers,
+        collegeId,
+        url,
+        dedupKey: dedupKey || (busId ? `${type}_${busId}` : null),
+        dedupTtlMs,
+      });
+      pushSentCount = pushRes.sent || 0;
+    }
+
+    // 5. SMS Dispatch if requested
     let smsSent = false;
     if (channels.sms) {
       let recipientMobiles = [];
@@ -117,7 +145,7 @@ async function createAndSendNotification({
     notif.deliveryStatus = {
       emailSent,
       smsSent,
-      log: `Email: ${emailSent ? 'Sent' : 'Skipped/Failed'}, SMS: ${smsSent ? 'Sent' : 'Skipped/Failed'}`,
+      log: `Email: ${emailSent ? 'Sent' : 'Skipped/Failed'}, SMS: ${smsSent ? 'Sent' : 'Skipped/Failed'}, Push: ${pushSentCount}`,
     };
     await notif.save();
 

@@ -31,6 +31,36 @@ const tripSchema = new mongoose.Schema(
       enum: ['morning_pickup', 'evening_drop', 'special'],
       default: 'morning_pickup',
     },
+    direction: {
+      type: String,
+      enum: ['college_to_stops', 'stops_to_college'],
+      default: 'stops_to_college',
+    },
+    serviceDate: {
+      type: String, // YYYY-MM-DD in Asia/Kolkata
+      index: true,
+    },
+    customStops: [
+      {
+        stop: { type: mongoose.Schema.Types.ObjectId, ref: 'Stop', default: null },
+        name: { type: String, trim: true, required: true },
+        area: { type: String, trim: true, default: '' },
+        latitude: { type: Number, required: true },
+        longitude: { type: Number, required: true },
+        order: { type: Number, required: true },
+        isIntermediate: { type: Boolean, default: false },
+      },
+    ],
+    routeSegments: [
+      {
+        fromName: { type: String, default: '' },
+        toName: { type: String, default: '' },
+        instruction: { type: String, default: '' },
+        distanceText: { type: String, default: '' },
+        durationText: { type: String, default: '' },
+        googleMapsUrl: { type: String, default: '' },
+      },
+    ],
     startTime: {
       type: Date,
       default: null,

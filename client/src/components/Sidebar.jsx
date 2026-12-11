@@ -19,6 +19,7 @@ import {
   Settings,
   X,
   LogOut,
+  Clock,
 } from 'lucide-react';
 
 export default function Sidebar({ isOpen, onClose }) {
@@ -53,6 +54,7 @@ export default function Sidebar({ isOpen, onClose }) {
     { to: '/admin/routes', label: 'Routes', icon: Compass },
     { to: '/admin/stops', label: 'Bus Stops', icon: MapPin },
     { to: '/admin/trips', label: 'Trip Logs', icon: History },
+    { to: '/admin/schedules', label: 'Bus Schedules & Timings', icon: Clock },
     { to: '/admin/attendance', label: 'Attendance', icon: CalendarCheck },
     { to: '/admin/notifications', label: 'Broadcasts', icon: Bell },
     { to: '/admin/reports', label: 'Reports & Analytics', icon: BarChart3 },

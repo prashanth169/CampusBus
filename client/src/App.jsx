@@ -37,6 +37,7 @@ import BusManagement from './pages/admin/BusManagement';
 import RouteManagement from './pages/admin/RouteManagement';
 import StopManagement from './pages/admin/StopManagement';
 import TripManagement from './pages/admin/TripManagement';
+import ScheduleManagement from './pages/admin/ScheduleManagement';
 import AttendanceManagement from './pages/admin/AttendanceManagement';
 import AdminNotifications from './pages/admin/AdminNotifications';
 import ReportsAnalytics from './pages/admin/ReportsAnalytics';
@@ -98,6 +99,7 @@ export default function App() {
               <Route path="/admin/routes" element={<RouteManagement />} />
               <Route path="/admin/stops" element={<StopManagement />} />
               <Route path="/admin/trips" element={<TripManagement />} />
+              <Route path="/admin/schedules" element={<ScheduleManagement />} />
               <Route path="/admin/attendance" element={<AttendanceManagement />} />
               <Route path="/admin/notifications" element={<AdminNotifications />} />
               <Route path="/admin/reports" element={<ReportsAnalytics />} />

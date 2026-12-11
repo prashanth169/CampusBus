@@ -23,6 +23,7 @@ const notificationSchema = new mongoose.Schema(
       enum: [
         'trip_started',
         'trip_completed',
+        'trip_cancelled',
         'delay',
         'emergency',
         'route_change',
@@ -68,6 +69,7 @@ const notificationSchema = new mongoose.Schema(
     ],
     deliveryChannels: {
       inApp: { type: Boolean, default: true },
+      push: { type: Boolean, default: true },
       email: { type: Boolean, default: false },
       sms: { type: Boolean, default: false },
     },

@@ -1,5 +1,7 @@
 const Notification = require('../models/Notification');
+const PushSubscription = require('../models/PushSubscription');
 const { createAndSendNotification } = require('../services/notificationService');
+const { getVapidPublicKey } = require('../services/pushService');
 const { resolveAdminCollegeScope } = require('../middleware/auth');
 
 /**
@@ -135,6 +137,114 @@ exports.broadcastAnnouncement = async (req, res) => {
       message: 'Announcement broadcast successfully.',
       notification: notif,
     });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.getVapidPublicKey = (req, res) => {
+  const publicKey = getVapidPublicKey();
+  return res.status(200).json({
+    success: Boolean(publicKey),
+    publicKey,
+    enabled: Boolean(publicKey),
+  });
+};
+
+exports.subscribePush = async (req, res) => {
+  try {
+    const { subscription, preferences } = req.body;
+    if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+      return res.status(400).json({ success: false, message: 'Valid PushSubscription object is required.' });
+    }
+
+    const updated = await PushSubscription.findOneAndUpdate(
+      { endpoint: subscription.endpoint },
+      {
+        user: req.user._id,
+        collegeId: req.user.collegeId || null,
+        role: req.user.role,
+        endpoint: subscription.endpoint,
+        keys: subscription.keys,
+        userAgent: req.headers['user-agent'] || '',
+        active: true,
+        ...(preferences ? { preferences } : {}),
+      },
+      { upsert: true, new: true }
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: 'Push notifications enabled for this device.',
+      subscription: { _id: updated._id, preferences: updated.preferences },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.updatePushPreferences = async (req, res) => {
+  try {
+    const { preferences } = req.body;
+    if (!preferences || typeof preferences !== 'object') {
+      return res.status(400).json({ success: false, message: 'Preferences object is required.' });
+    }
+
+    const allowedKeys = [
+      'tripStarted',
+      'busApproaching',
+      'etaDelay',
+      'tripCancelled',
+      'routeChanges',
+      'driverRequests',
+    ];
+    const cleanPrefs = {};
+    for (const k of allowedKeys) {
+      if (preferences[k] !== undefined) cleanPrefs[`preferences.${k}`] = Boolean(preferences[k]);
+    }
+
+    await PushSubscription.updateMany({ user: req.user._id }, { $set: cleanPrefs });
+
+    const subs = await PushSubscription.find({ user: req.user._id }).select('preferences active').lean();
+    return res.status(200).json({
+      success: true,
+      message: 'Notification preferences saved.',
+      preferences: subs[0]?.preferences || preferences,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.getPushStatus = async (req, res) => {
+  try {
+    const subs = await PushSubscription.find({ user: req.user._id, active: true })
+      .select('preferences endpoint createdAt')
+      .lean();
+    return res.status(200).json({
+      success: true,
+      subscribed: subs.length > 0,
+      devicesCount: subs.length,
+      preferences: subs[0]?.preferences || {
+        tripStarted: true,
+        busApproaching: true,
+        etaDelay: true,
+        tripCancelled: true,
+        routeChanges: true,
+        driverRequests: true,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.unsubscribePush = async (req, res) => {
+  try {
+    const { endpoint } = req.body || {};
+    const filter = endpoint ? { user: req.user._id, endpoint } : { user: req.user._id };
+    await PushSubscription.deleteMany(filter);
+    return res.status(200).json({ success: true, message: 'Push notifications disabled.' });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }

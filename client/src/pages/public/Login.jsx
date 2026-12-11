@@ -201,7 +201,7 @@ export default function Login() {
               </div>
               {role === 'driver' && (
                 <p className="text-[11px] text-center text-campus-muted mt-2">
-                  New drivers signing in with Google will complete the Driver Registration &amp; Licence Approval form.
+                  Existing approved drivers &amp; students sign in directly; new drivers complete the Driver Access &amp; Licence form.
                 </p>
               )}
             </div>

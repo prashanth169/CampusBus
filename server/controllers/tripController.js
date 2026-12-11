@@ -1,12 +1,14 @@
+const mongoose = require('mongoose');
 const Trip = require('../models/Trip');
 const Bus = require('../models/Bus');
 const Driver = require('../models/Driver');
 const BusLocation = require('../models/BusLocation');
 const Route = require('../models/Route');
-const { headingToDirection } = require('../services/geoService');
 const { computeLiveTripProgress } = require('../services/tripProgressHelper');
-const { getOrderedRouteSequence } = require('../utils/scheduleUtils');
+const { headingToDirection } = require('../services/geoService');
+const { generateSegmentDirections } = require('../services/routingService');
 const { createAndSendNotification } = require('../services/notificationService');
+const { getLocalDateParts, getOrderedRouteSequence } = require('../utils/scheduleUtils');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 let socketIO = null;
@@ -20,7 +22,7 @@ exports.setSocketIO = (io) => {
  */
 exports.startTrip = async (req, res) => {
   try {
-    const { busId, tripType = 'morning_pickup' } = req.body;
+    const { busId, tripType, direction, customStops = [] } = req.body;
 
     let driver;
     if (req.user.role === 'driver') {
@@ -75,9 +77,48 @@ exports.startTrip = async (req, res) => {
     const route = await Route.findById(bus.assignedRoute._id || bus.assignedRoute)
       .populate('collegeId', 'collegeName code latitude longitude')
       .populate('stops.stop');
-    const travelDirection = tripType === 'evening_drop' ? 'college_to_stops' : 'stops_to_college';
-    const seq = getOrderedRouteSequence(route, travelDirection);
-    const firstStop = seq.stops?.[0]?.stop || route?.stops?.[0]?.stop || null;
+
+    const resolvedDirection =
+      direction === 'college_to_stops' || direction === 'stops_to_college'
+        ? direction
+        : tripType === 'evening_drop'
+        ? 'college_to_stops'
+        : 'stops_to_college';
+
+    const resolvedTripType =
+      tripType === 'morning_pickup' || tripType === 'evening_drop' || tripType === 'special'
+        ? tripType
+        : resolvedDirection === 'college_to_stops'
+        ? 'evening_drop'
+        : 'morning_pickup';
+
+    const seq = getOrderedRouteSequence(route.toObject ? route.toObject() : route, resolvedDirection);
+
+    const normalizedCustomStops =
+      Array.isArray(customStops) && customStops.length >= 2
+        ? customStops.map((s, idx) => ({
+            stop: s.stop || s.stopId || null,
+            name: s.name || `Stop ${idx + 1}`,
+            area: s.area || '',
+            latitude: Number(s.latitude),
+            longitude: Number(s.longitude),
+            order: idx + 1,
+            isIntermediate: Boolean(s.isIntermediate),
+          }))
+        : seq.stops.map((s, idx) => ({
+            stop: s.stop?._id || null,
+            name: s.stop?.name || `Stop ${idx + 1}`,
+            area: s.stop?.area || '',
+            latitude: Number(s.stop?.latitude),
+            longitude: Number(s.stop?.longitude),
+            order: idx + 1,
+            isIntermediate: false,
+          }));
+
+    const firstStop = normalizedCustomStops[0] || null;
+    const routeSegments = await generateSegmentDirections({ stops: normalizedCustomStops });
+    const now = new Date();
+    const serviceDate = getLocalDateParts(now).dateKey;
     const collegeId = bus.collegeId || driver.collegeId || route?.collegeId?._id || route?.collegeId || null;
 
     const trip = new Trip({
@@ -85,18 +126,22 @@ exports.startTrip = async (req, res) => {
       bus: bus._id,
       driver: driver._id,
       route: route._id,
-      tripType,
-      startTime: new Date(),
+      tripType: resolvedTripType,
+      direction: resolvedDirection,
+      serviceDate,
+      customStops: normalizedCustomStops,
+      routeSegments,
+      startTime: now,
       status: 'in_progress',
       currentStopIndex: 0,
       nextStop: firstStop
         ? {
-            stopId: firstStop._id,
+            stopId: mongoose.Types.ObjectId.isValid(String(firstStop.stop || '')) ? firstStop.stop : null,
             name: firstStop.name,
-            etaMinutes: seq.stops[0]?.scheduledTimeOffsetMinutes || 5,
-            distanceMeters: 1000,
+            etaMinutes: null,
+            distanceMeters: null,
           }
-        : { name: 'Starting Point', etaMinutes: 5, distanceMeters: 0 },
+        : { name: 'Starting Point', etaMinutes: null, distanceMeters: null },
     });
 
     await trip.save();
@@ -115,21 +160,33 @@ exports.startTrip = async (req, res) => {
         busId: bus._id,
         collegeId,
         busNumber: bus.busNumber,
+        direction: resolvedDirection,
+        tripType: resolvedTripType,
+        serviceDate,
+        customStops: normalizedCustomStops,
+        routeSegments,
         route: { name: route.name, code: route.code },
         startTime: trip.startTime,
       });
-      socketIO.emit('fleet_update', { busId: bus._id, collegeId, status: 'on_trip', activeTripId: trip._id });
+      socketIO.emit('fleet_update', {
+        busId: bus._id,
+        collegeId,
+        status: 'on_trip',
+        activeTripId: trip._id,
+        direction: resolvedDirection,
+      });
     }
 
     await createAndSendNotification({
       collegeId,
       title: `Trip Started: Bus ${bus.busNumber}`,
-      message: `Bus ${bus.busNumber} has started its journey on route ${route.name}.`,
+      message: `Bus ${bus.busNumber} started (${resolvedDirection === 'college_to_stops' ? 'College → End Stop' : 'End Stop → College'}) on ${route.name}.`,
       type: 'trip_started',
       priority: 'normal',
       busId: bus._id,
       routeId: route._id,
-      channels: { inApp: true, email: false, sms: false },
+      dedupKey: `trip_started_${trip._id}`,
+      channels: { inApp: true, push: true, email: false, sms: false },
     });
 
     return res.status(201).json({
@@ -204,12 +261,11 @@ exports.updateTripLocation = async (req, res) => {
     let upcomingStops = [];
     let progress = null;
     if (trip.route && trip.route.stops && trip.route.stops.length > 0) {
-      progress = computeLiveTripProgress({
+      progress = await computeLiveTripProgress({
         route: trip.route.toObject ? trip.route.toObject() : trip.route,
         trip,
         latitude: Number(latitude),
         longitude: Number(longitude),
-        speed: Number(speed),
         heading: Number(heading),
         updatedAt: timestamp,
         now: timestamp,
@@ -218,20 +274,36 @@ exports.updateTripLocation = async (req, res) => {
       const nextStopInfo = progress.nextStopInfo;
       if (nextStopInfo) {
         trip.nextStop = {
-          stopId: nextStopInfo.stopId,
+          stopId: mongoose.Types.ObjectId.isValid(String(nextStopInfo.stopId || ''))
+            ? nextStopInfo.stopId
+            : null,
           name: nextStopInfo.name,
-          etaMinutes: nextStopInfo.etaMinutes,
-          distanceMeters: nextStopInfo.distanceMeters,
+          etaMinutes: nextStopInfo.etaMinutes ?? null,
+          distanceMeters: nextStopInfo.distanceMeters ?? null,
         };
         trip.currentStopIndex = nextStopInfo.order;
         upcomingStops = progress.upcomingStops || [];
 
-        if (nextStopInfo.isApproaching && socketIO) {
-          socketIO.to(`bus_${trip.bus}`).emit('bus_approaching_stop', {
+        if (nextStopInfo.isApproaching) {
+          if (socketIO) {
+            socketIO.to(`bus_${trip.bus}`).emit('bus_approaching_stop', {
+              busId: trip.bus,
+              stopName: nextStopInfo.name,
+              distanceMeters: nextStopInfo.distanceMeters,
+              etaMinutes: nextStopInfo.etaMinutes,
+            });
+          }
+          await createAndSendNotification({
+            collegeId: trip.collegeId || null,
+            title: `Bus Approaching ${nextStopInfo.name}`,
+            message: `Your bus is approaching ${nextStopInfo.name}.${nextStopInfo.etaMinutes !== null ? ` ETA ~${nextStopInfo.etaMinutes} min.` : ''}`,
+            type: 'approaching_stop',
+            priority: 'high',
             busId: trip.bus,
-            stopName: nextStopInfo.name,
-            distanceMeters: nextStopInfo.distanceMeters,
-            etaMinutes: nextStopInfo.etaMinutes,
+            routeId: trip.route?._id || trip.route,
+            dedupKey: `approaching_${trip._id}_${nextStopInfo.stopId || nextStopInfo.name}`,
+            dedupTtlMs: 300000,
+            channels: { inApp: false, push: true, email: false, sms: false },
           });
         }
       }
@@ -258,14 +330,17 @@ exports.updateTripLocation = async (req, res) => {
       longitude: Number(longitude),
       speed: Number(speed),
       heading: Number(heading),
-      direction: headingToDirection(Number(heading)),
+      direction: progress?.direction || headingToDirection(Number(heading)),
       accuracy: Number(accuracy),
+      travelDirection: progress?.travelDirection || trip.direction,
       currentStopIndex: trip.currentStopIndex,
       nextStop: trip.nextStop,
       upcomingStops,
+      passedStopIds: progress?.passedStopIds || [],
       gpsStatus: progress?.gpsStatus || 'live',
+      etaAvailable: Boolean(progress?.etaAvailable),
+      etaMessage: progress?.etaMessage || '',
       etaReliable: progress?.etaReliable !== false,
-      smoothedSpeedKmh: progress?.smoothedSpeedKmh || null,
       delayMinutes: trip.delayMinutes,
       status: trip.status,
       timestamp,
@@ -450,6 +525,145 @@ exports.completeTrip = async (req, res) => {
       message: 'Trip marked as completed.',
       trip,
     });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Task 8: Driver updates intermediate stops on an active trip (strictly authorized to assigned driver/admin)
+ * PUT /api/trips/:id/stops
+ */
+exports.updateTripIntermediateStops = async (req, res) => {
+  try {
+    const { customStops } = req.body;
+    if (!Array.isArray(customStops) || customStops.length < 2) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least 2 ordered stops (starting point to destination) are required.',
+      });
+    }
+
+    const trip = await Trip.findById(req.params.id).populate('bus route');
+    if (!trip || !['in_progress', 'delayed', 'scheduled'].includes(trip.status)) {
+      return res.status(404).json({ success: false, message: 'Modifiable trip not found.' });
+    }
+
+    if (req.user.role === 'driver') {
+      const driver = await Driver.findOne({ user: req.user._id });
+      if (!driver || String(driver._id) !== String(trip.driver)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Only the driver assigned to this trip can modify its stops.',
+        });
+      }
+    } else if (req.user.role === 'admin' && !assertCollegeAccess(req, trip.collegeId || trip.bus?.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Trip belongs to another college.' });
+    }
+
+    const sanitizedStops = customStops.map((s, idx) => ({
+      stop: s.stop || s.stopId || null,
+      name: String(s.name || `Stop ${idx + 1}`).trim(),
+      area: String(s.area || '').trim(),
+      latitude: Number(s.latitude),
+      longitude: Number(s.longitude),
+      order: idx + 1,
+      isIntermediate: Boolean(s.isIntermediate),
+    }));
+
+    if (sanitizedStops.some((s) => !Number.isFinite(s.latitude) || !Number.isFinite(s.longitude))) {
+      return res.status(400).json({ success: false, message: 'Every stop must have valid coordinates.' });
+    }
+
+    const routeSegments = await generateSegmentDirections({ stops: sanitizedStops });
+    trip.customStops = sanitizedStops;
+    trip.routeSegments = routeSegments;
+    await trip.save();
+
+    if (socketIO) {
+      socketIO.to(`bus_${trip.bus._id || trip.bus}`).emit('trip_route_updated', {
+        tripId: trip._id,
+        busId: trip.bus._id || trip.bus,
+        direction: trip.direction,
+        customStops: sanitizedStops,
+        routeSegments,
+      });
+    }
+
+    await createAndSendNotification({
+      collegeId: trip.collegeId || trip.bus?.collegeId || null,
+      title: `Route Stops Updated: Bus ${trip.bus?.busNumber || ''}`,
+      message: `Updated stop sequence (${sanitizedStops.length} stops) with intermediate stops for active trip.`,
+      type: 'route_change',
+      priority: 'high',
+      busId: trip.bus._id || trip.bus,
+      routeId: trip.route?._id || trip.route,
+      dedupKey: `route_change_${trip._id}_${sanitizedStops.length}`,
+      channels: { inApp: true, push: true, email: false, sms: false },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Intermediate stops and segment directions saved and shared.',
+      trip,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Cancel an active trip cleanly
+ * POST /api/trips/:id/cancel
+ */
+exports.cancelTrip = async (req, res) => {
+  try {
+    const { reason = 'Trip cancelled by driver / administrator' } = req.body || {};
+    const trip = await Trip.findById(req.params.id).populate('bus route');
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'Trip not found.' });
+    }
+
+    if (req.user.role === 'driver') {
+      const driver = await Driver.findOne({ user: req.user._id });
+      if (!driver || String(driver._id) !== String(trip.driver)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Only assigned driver can cancel this trip.' });
+      }
+    } else if (req.user.role === 'admin' && !assertCollegeAccess(req, trip.collegeId || trip.bus?.collegeId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Trip belongs to another college.' });
+    }
+
+    trip.status = 'cancelled';
+    trip.delayReason = reason;
+    trip.endTime = new Date();
+    await trip.save();
+
+    await Driver.findByIdAndUpdate(trip.driver, { currentTrip: null, status: 'available' });
+    await Bus.findByIdAndUpdate(trip.bus._id, { status: 'active', deviceStatus: 'offline' });
+
+    const collegeId = trip.collegeId || trip.bus?.collegeId || null;
+    if (socketIO) {
+      socketIO.to(`bus_${trip.bus._id}`).emit('trip_completed', {
+        tripId: trip._id,
+        busId: trip.bus._id,
+        status: 'cancelled',
+        reason,
+      });
+    }
+
+    await createAndSendNotification({
+      collegeId,
+      title: `Trip Cancelled: Bus ${trip.bus.busNumber}`,
+      message: `${reason} (${trip.route?.name || ''})`,
+      type: 'trip_cancelled',
+      priority: 'urgent',
+      busId: trip.bus._id,
+      routeId: trip.route?._id,
+      dedupKey: `trip_cancelled_${trip._id}`,
+      channels: { inApp: true, push: true, email: false, sms: false },
+    });
+
+    return res.status(200).json({ success: true, message: 'Trip cancelled.', trip });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }

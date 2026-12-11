@@ -5,7 +5,7 @@ const Bus = require('../models/Bus');
 const Route = require('../models/Route');
 const Trip = require('../models/Trip');
 const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
-const { getLocalStartOfDay, evaluateDailyScheduleStatus } = require('../utils/scheduleUtils');
+const { getLocalStartOfDay, getLocalDateParts, evaluateDailyScheduleStatus } = require('../utils/scheduleUtils');
 const { calculateStudentTravelEta } = require('../services/routingService');
 const { computeLiveTripProgress } = require('../services/tripProgressHelper');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
@@ -360,15 +360,19 @@ exports.getMyStudentDashboard = async (req, res) => {
           }),
         Trip.find({
           bus: student.assignedBus._id,
-          $or: [{ startTime: { $gte: localStartOfDay } }, { createdAt: { $gte: localStartOfDay } }],
+          $or: [
+            { serviceDate: getLocalDateParts(now).dateKey },
+            { startTime: { $gte: localStartOfDay } },
+            { createdAt: { $gte: localStartOfDay } },
+          ],
         })
-          .select('status tripType startTime endTime currentStopIndex')
+          .select('status tripType direction serviceDate startTime endTime currentStopIndex')
           .lean(),
       ]);
 
       const busLoc = student.assignedBus.currentLocation;
       if (activeTrip && busLoc) {
-        progress = computeLiveTripProgress({
+        progress = await computeLiveTripProgress({
           route: student.assignedRoute?.toObject ? student.assignedRoute.toObject() : student.assignedRoute,
           trip: activeTrip,
           latitude: busLoc.latitude,
@@ -401,7 +405,11 @@ exports.getMyStudentDashboard = async (req, res) => {
       assignedStop: student.assignedStop,
       activeTrip,
       scheduleStatus,
-      gpsStatus: progress?.gpsStatus || (activeTrip ? 'offline' : 'offline'),
+      gpsStatus: progress?.gpsStatus || 'offline',
+      etaAvailable: Boolean(activeTrip && progress?.etaAvailable),
+      etaMessage: progress?.etaMessage || null,
+      trafficAware: Boolean(progress?.trafficAware),
+      passedStopIds: progress?.passedStopIds || [],
       upcomingStops: progress?.upcomingStops || [],
     });
   } catch (error) {
@@ -561,8 +569,9 @@ exports.getMyTravelEta = async (req, res) => {
     });
 
     if (!result.success) {
-      return res.status(503).json({
+      return res.status(200).json({
         success: false,
+        etaAvailable: false,
         message: result.error,
         googleMapsUrl: result.googleMapsUrl,
       });

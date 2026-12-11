@@ -8,6 +8,7 @@ const {
   calculateRoadRoute,
   snapCoordinateToRoad,
   alignStopsToMainRoadAndDirections,
+  proposeGoogleRoadSnapForStop,
 } = require('../services/routingService');
 const { calculateDistanceMeters } = require('../services/geoService');
 const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
@@ -383,6 +384,185 @@ exports.deleteStop = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: 'Stop deleted successfully.',
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Propose a road-snapped coordinate fix for a stop using Google Roads API
+ * Preserves existing stop coordinates until an admin explicitly approves.
+ * POST /api/stops/:id/propose-road-fix
+ */
+exports.proposeStopRoadFix = async (req, res) => {
+  try {
+    const stop = await Stop.findById(req.params.id);
+    if (!stop) {
+      return res.status(404).json({ success: false, message: 'Stop not found.' });
+    }
+
+    if (
+      req.user.role === 'admin' &&
+      stop.createdByCollege &&
+      !assertCollegeAccess(req, stop.createdByCollege)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: This predefined stop belongs to another college and cannot be modified.',
+      });
+    }
+
+    const proposal = await proposeGoogleRoadSnapForStop({
+      latitude: stop.latitude,
+      longitude: stop.longitude,
+      name: stop.name,
+    });
+
+    if (!proposal.success) {
+      return res.status(200).json({
+        success: false,
+        googleMapsConfigured: Boolean(proposal.googleMapsConfigured),
+        message: proposal.message,
+        stop,
+      });
+    }
+
+    if (!stop.originalCoordinates || typeof stop.originalCoordinates.latitude !== 'number') {
+      stop.originalCoordinates = {
+        latitude: stop.latitude,
+        longitude: stop.longitude,
+      };
+    }
+
+    stop.proposedCorrection = proposal.proposed;
+    await stop.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Proposed road-aligned stop position ready for admin approval.',
+      proposed: proposal.proposed,
+      stop,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Approve & apply a proposed or manually adjusted road-aligned stop position,
+ * then recalculate affected route geometries.
+ * POST /api/stops/:id/approve-road-fix
+ */
+exports.approveStopRoadFix = async (req, res) => {
+  try {
+    const stop = await Stop.findById(req.params.id);
+    if (!stop) {
+      return res.status(404).json({ success: false, message: 'Stop not found.' });
+    }
+
+    if (
+      req.user.role === 'admin' &&
+      stop.createdByCollege &&
+      !assertCollegeAccess(req, stop.createdByCollege)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: This predefined stop belongs to another college and cannot be modified.',
+      });
+    }
+
+    const reqLat = req.body?.latitude !== undefined ? Number(req.body.latitude) : null;
+    const reqLng = req.body?.longitude !== undefined ? Number(req.body.longitude) : null;
+    const proposed = stop.proposedCorrection;
+
+    const targetLat =
+      Number.isFinite(reqLat)
+        ? reqLat
+        : proposed && typeof proposed.latitude === 'number'
+        ? proposed.latitude
+        : null;
+    const targetLng =
+      Number.isFinite(reqLng)
+        ? reqLng
+        : proposed && typeof proposed.longitude === 'number'
+        ? proposed.longitude
+        : null;
+
+    if (!Number.isFinite(targetLat) || !Number.isFinite(targetLng)) {
+      return res.status(400).json({
+        success: false,
+        message: 'No proposed or valid coordinates available to approve.',
+      });
+    }
+
+    if (!stop.originalCoordinates || typeof stop.originalCoordinates.latitude !== 'number') {
+      stop.originalCoordinates = {
+        latitude: stop.latitude,
+        longitude: stop.longitude,
+      };
+    }
+
+    stop.latitude = Number(targetLat.toFixed(6));
+    stop.longitude = Number(targetLng.toFixed(6));
+    stop.onwardCoordinates = {
+      ...(stop.onwardCoordinates || {}),
+      latitude: stop.latitude,
+      longitude: stop.longitude,
+      snapped: true,
+      roadName: req.body?.roadName || proposed?.roadName || stop.onwardCoordinates?.roadName || '',
+      distanceFromOriginalM: calculateDistanceMeters(
+        stop.originalCoordinates.latitude,
+        stop.originalCoordinates.longitude,
+        stop.latitude,
+        stop.longitude
+      ),
+      status: 'snapped',
+    };
+    stop.proposedCorrection = {
+      ...(proposed?.toObject ? proposed.toObject() : proposed || {}),
+      latitude: stop.latitude,
+      longitude: stop.longitude,
+      status: 'approved',
+      proposedAt: new Date(),
+    };
+    stop.verificationStatus = 'verified';
+
+    await stop.save();
+
+    const affectedRoutes = [];
+    const routes = await Route.find({ 'stops.stop': stop._id }).populate('stops.stop');
+    for (const route of routes) {
+      const orderedWaypoints = (route.stops || [])
+        .slice()
+        .sort((a, b) => a.order - b.order)
+        .map((s) => s.stop)
+        .filter(Boolean);
+
+      if (orderedWaypoints.length >= 2) {
+        const calc = await calculateRoadRoute(orderedWaypoints);
+        if (calc.success) {
+          route.roadGeometry = calc.roadGeometry;
+          route.distanceKm = calc.distanceKm;
+          route.estimatedDurationMinutes = calc.estimatedDurationMinutes;
+          route.legDistances = calc.legDistances;
+          route.legDurations = calc.legDurations;
+          route.routingStatus = 'ok';
+          route.routingError = '';
+        } else {
+          route.routingStatus = 'error';
+          route.routingError = calc.error;
+        }
+        await route.save();
+        affectedRoutes.push({ id: route._id, code: route.code, routingStatus: route.routingStatus });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Stop road location approved and ${affectedRoutes.length} route(s) updated.`,
+      stop,
+      recalculatedRoutes: affectedRoutes,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

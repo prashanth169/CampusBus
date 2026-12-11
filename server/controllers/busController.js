@@ -6,7 +6,7 @@ const Trip = require('../models/Trip');
 const College = require('../models/College');
 const { computeLiveTripProgress } = require('../services/tripProgressHelper');
 const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
-const { getLocalStartOfDay, evaluateDailyScheduleStatus } = require('../utils/scheduleUtils');
+const { getLocalStartOfDay, getLocalDateParts, evaluateDailyScheduleStatus } = require('../utils/scheduleUtils');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 
 /**
@@ -400,23 +400,30 @@ exports.getBusLiveLocation = async (req, res) => {
 
     const now = new Date();
     const localStartOfDay = getLocalStartOfDay(now);
+    const localDateKey = getLocalDateParts(now).dateKey;
 
     const [activeTrip, todayTrips] = await Promise.all([
       Trip.findOne({
         bus: bus._id,
         status: { $in: ['in_progress', 'delayed'] },
-      }).select('status tripType nextStop currentStopIndex delayMinutes delayReason startTime polylineHistory'),
+      }).select(
+        'status tripType direction serviceDate customStops routeSegments nextStop currentStopIndex delayMinutes delayReason startTime polylineHistory'
+      ),
       Trip.find({
         bus: bus._id,
-        $or: [{ startTime: { $gte: localStartOfDay } }, { createdAt: { $gte: localStartOfDay } }],
+        $or: [
+          { serviceDate: localDateKey },
+          { startTime: { $gte: localStartOfDay } },
+          { createdAt: { $gte: localStartOfDay } },
+        ],
       })
-        .select('status tripType startTime endTime currentStopIndex')
+        .select('status tripType direction serviceDate startTime endTime currentStopIndex')
         .lean(),
     ]);
 
     const loc = bus.currentLocation;
     const progress = activeTrip
-      ? computeLiveTripProgress({
+      ? await computeLiveTripProgress({
           route: bus.assignedRoute?.toObject ? bus.assignedRoute.toObject() : bus.assignedRoute,
           trip: activeTrip,
           latitude: loc?.latitude,
@@ -431,8 +438,13 @@ exports.getBusLiveLocation = async (req, res) => {
           gpsStatus: 'offline',
           gpsAgeSeconds: null,
           etaReliable: false,
+          etaAvailable: false,
+          etaMessage: 'Trip not active',
+          trafficAware: false,
           gpsMessage: 'Trip not active',
           direction: null,
+          travelDirection: null,
+          passedStopIds: [],
           nextStopInfo: null,
           upcomingStops: [],
         };
@@ -458,11 +470,19 @@ exports.getBusLiveLocation = async (req, res) => {
       registrationNumber: bus.registrationNumber,
       status: bus.status,
       tripStarted: Boolean(activeTrip),
+      actualDepartureTime: activeTrip?.startTime || null,
+      tripDirection: activeTrip?.direction || progress.travelDirection || null,
       hasLiveGps: showGpsCoords,
       gpsStatus: progress.gpsStatus,
       gpsAgeSeconds: progress.gpsAgeSeconds,
       gpsMessage: progress.gpsMessage,
       etaReliable: Boolean(activeTrip && progress.etaReliable),
+      etaAvailable: Boolean(activeTrip && progress.etaAvailable),
+      etaMessage: progress.etaMessage || null,
+      trafficAware: Boolean(progress.trafficAware),
+      passedStopIds: progress.passedStopIds || [],
+      customStops: activeTrip?.customStops || [],
+      routeSegments: activeTrip?.routeSegments || [],
       deviceStatus: showGpsCoords ? bus.deviceStatus : 'offline',
       location: showGpsCoords ? bus.currentLocation : null,
       direction: showGpsCoords ? progress.direction : null,

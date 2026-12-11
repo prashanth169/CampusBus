@@ -70,6 +70,16 @@ const stopSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    proposedCorrection: {
+      latitude: { type: Number, default: null },
+      longitude: { type: Number, default: null },
+      roadName: { type: String, trim: true, default: '' },
+      placeId: { type: String, trim: true, default: '' },
+      provider: { type: String, trim: true, default: '' },
+      distanceFromOriginalM: { type: Number, default: null },
+      proposedAt: { type: Date, default: null },
+      status: { type: String, enum: ['none', 'pending_review', 'approved', 'rejected'], default: 'none' },
+    },
     address: {
       type: String,
       trim: true,

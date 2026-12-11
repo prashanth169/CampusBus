@@ -31,7 +31,9 @@ export default function MyRoute() {
   const [allRoutes, setAllRoutes] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRoute, setSelectedRoute] = useState(null);
-  const [viewDirection, setViewDirection] = useState(() => getDefaultTravelDirection(null));
+  const [schedulePeriod, setSchedulePeriod] = useState(() =>
+    new Date().getHours() >= 12 ? 'evening' : 'morning'
+  );
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -110,8 +112,9 @@ export default function MyRoute() {
 
   const assignedStop = myData?.assignedStop;
   const myBus = myData?.bus;
+  const scheduleDirection = schedulePeriod === 'evening' ? 'college_to_stops' : 'stops_to_college';
   const orderedSelected = selectedRoute
-    ? getOrderedRouteSequence(selectedRoute, viewDirection, selectedRoute.collegeId)
+    ? getOrderedRouteSequence(selectedRoute, scheduleDirection, selectedRoute.collegeId)
     : null;
 
   return (
@@ -210,25 +213,25 @@ export default function MyRoute() {
           <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-semibold">
             <button
               type="button"
-              onClick={() => setViewDirection('stops_to_college')}
-              className={`px-2.5 py-1 rounded-lg transition ${
-                viewDirection === 'stops_to_college'
+              onClick={() => setSchedulePeriod('morning')}
+              className={`px-3 py-1 rounded-lg transition ${
+                schedulePeriod === 'morning'
                   ? 'bg-white text-campus-navy shadow-xs font-bold'
                   : 'text-campus-muted'
               }`}
             >
-              Stops → College
+              Morning Schedule
             </button>
             <button
               type="button"
-              onClick={() => setViewDirection('college_to_stops')}
-              className={`px-2.5 py-1 rounded-lg transition ${
-                viewDirection === 'college_to_stops'
+              onClick={() => setSchedulePeriod('evening')}
+              className={`px-3 py-1 rounded-lg transition ${
+                schedulePeriod === 'evening'
                   ? 'bg-white text-campus-navy shadow-xs font-bold'
                   : 'text-campus-muted'
               }`}
             >
-              College → Stops
+              Evening Schedule
             </button>
           </div>
         </div>
@@ -271,7 +274,7 @@ export default function MyRoute() {
             routingError={selectedRoute.routingError || ''}
             busNumber={selectedRoute.busNumber || selectedRoute.code || 'BUS'}
             highlightStopName={searchQuery.trim() || assignedStop?.name || ''}
-            contextKey={`${selectedRoute._id}:${viewDirection}`}
+            contextKey={`${selectedRoute._id}:${schedulePeriod}`}
             height="380px"
           />
         </div>
@@ -294,7 +297,7 @@ export default function MyRoute() {
           <div className="grid grid-cols-1 gap-4">
             {matchingRoutes.map((route) => {
               const isSelected = selectedRoute?._id === route._id;
-              const orderedCard = getOrderedRouteSequence(route, viewDirection, route.collegeId);
+              const orderedCard = getOrderedRouteSequence(route, scheduleDirection, route.collegeId);
               return (
                 <div
                   key={route._id}
@@ -337,7 +340,7 @@ export default function MyRoute() {
                   <div className="mt-3">
                     <div className="text-[11px] font-semibold text-campus-muted mb-2">
                       Complete Stop Sequence ({orderedCard.stops.length} stops •{' '}
-                      {viewDirection === 'college_to_stops' ? 'College → Stops' : 'Stops → College'}):
+                      {scheduleDirection === 'college_to_stops' ? 'College → End Stop' : 'Stops → College'}):
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       {orderedCard.stops.map((s, idx) => {

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { driverAPI, authAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import LoadingSpinner from '../../components/LoadingSpinner';
+import NotificationPreferencesCard from '../../components/NotificationPreferencesCard';
 import { User, Bus, ShieldCheck, Lock, Phone, CheckCircle2, AlertCircle, Star } from 'lucide-react';
 
 export default function DriverProfile() {
@@ -211,6 +212,8 @@ export default function DriverProfile() {
           </div>
         </form>
       </div>
+
+      <NotificationPreferencesCard />
     </div>
   );
 }

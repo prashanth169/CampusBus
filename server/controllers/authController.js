@@ -617,9 +617,19 @@ exports.googleAuth = async (req, res) => {
     }
 
     const normalizedEmail = payload.email.toLowerCase().trim();
-    let user = await User.findOne({
+    const matchedUsers = await User.find({
       $or: [{ email: normalizedEmail }, { googleId: payload.sub }],
     });
+
+    if (matchedUsers.length > 1) {
+      return res.status(409).json({
+        success: false,
+        message:
+          'Multiple conflicting account records exist for this Google identity. Please contact your college administrator.',
+      });
+    }
+
+    let user = matchedUsers[0] || null;
 
     if (user) {
       if (user.role === 'driver' && user.approvalStatus && user.approvalStatus !== 'approved') {
@@ -632,14 +642,8 @@ exports.googleAuth = async (req, res) => {
         });
       }
 
-      if (role && user.role !== role && user.role !== 'superadmin') {
-        return res.status(403).json({
-          success: false,
-          message: `Account is registered as '${user.role}', not '${role}'. Please select the '${user.role}' tab to sign in.`,
-        });
-      }
-
-      // Activate unverified local student if they verify ownership via Google
+      // Database-stored role is authoritative regardless of whichever role tab user selected before Google Sign-In
+      // Admins still require active status verified below; students/drivers never elevate privileges.
       if (user.role === 'student' && !user.emailVerified) {
         user.emailVerified = true;
         user.isActive = true;

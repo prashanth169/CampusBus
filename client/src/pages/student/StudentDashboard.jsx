@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { studentAPI, notificationAPI, collegeAPI, busAPI } from '../../services/api';
+import { studentAPI, notificationAPI, collegeAPI, busAPI, scheduleAPI } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import { useAuth } from '../../context/AuthContext';
 import { Link } from 'react-router-dom';
@@ -31,6 +31,7 @@ import {
   RefreshCw,
   ExternalLink,
   ArrowLeftRight,
+  Calendar,
 } from 'lucide-react';
 
 const TRAVEL_MODES = [
@@ -82,7 +83,12 @@ export default function StudentDashboard() {
   const [loadingBuses, setLoadingBuses] = useState(false);
   const [selectedBusId, setSelectedBusId] = useState('');
   const [selectedStopId, setSelectedStopId] = useState('');
-  const [viewDirection, setViewDirection] = useState(() => getDefaultTravelDirection(null));
+  const [selectedDate, setSelectedDate] = useState('');
+  const [schedulePeriod, setSchedulePeriod] = useState(() =>
+    new Date().getHours() >= 12 ? 'evening' : 'morning'
+  );
+  const [dailySchedule, setDailySchedule] = useState(null);
+  const [scheduleLoading, setScheduleLoading] = useState(false);
 
   // Explicit opt-in Student Geolocation & Multi-Mode Travel Recommendation
   const [geoStatus, setGeoStatus] = useState('idle'); // 'idle' | 'requesting' | 'granted' | 'denied' | 'unsupported'
@@ -119,6 +125,11 @@ export default function StudentDashboard() {
           hasLiveGps: true,
           gpsStatus: loc.gpsStatus || 'live',
           etaReliable: loc.etaReliable !== false,
+          etaAvailable: Boolean(loc.etaAvailable),
+          etaMessage: loc.etaMessage || prev?.etaMessage || null,
+          passedStopIds: loc.passedStopIds || prev?.passedStopIds || [],
+          tripDirection: loc.travelDirection || prev?.tripDirection,
+          customStops: loc.customStops || prev?.customStops || [],
           deviceStatus: 'online',
           direction: loc.direction,
           location: {
@@ -132,6 +143,8 @@ export default function StudentDashboard() {
           trip: {
             ...(prev?.trip || {}),
             status: loc.status || 'in_progress',
+            direction: loc.travelDirection || prev?.trip?.direction,
+            customStops: loc.customStops || prev?.trip?.customStops,
             nextStop: loc.nextStop || prev?.trip?.nextStop,
             currentStopIndex: loc.currentStopIndex || prev?.trip?.currentStopIndex,
             delayMinutes: loc.delayMinutes ?? prev?.trip?.delayMinutes,
@@ -144,6 +157,7 @@ export default function StudentDashboard() {
       fetchDashboard();
       if (selectedBusId) {
         fetchBusLiveStatus(selectedBusId);
+        fetchDailySchedule(selectedBusId, selectedDate, schedulePeriod, selectedStopId);
       }
     };
 
@@ -151,12 +165,16 @@ export default function StudentDashboard() {
     socket.on('trip_started', handleTripStatus);
     socket.on('trip_delayed', handleTripStatus);
     socket.on('trip_completed', handleTripStatus);
+    socket.on('trip_cancelled', handleTripStatus);
+    socket.on('trip_route_updated', handleTripStatus);
 
     return () => {
       socket.off('bus_location_update', handleLocationUpdate);
       socket.off('trip_started', handleTripStatus);
       socket.off('trip_delayed', handleTripStatus);
       socket.off('trip_completed', handleTripStatus);
+      socket.off('trip_cancelled', handleTripStatus);
+      socket.off('trip_route_updated', handleTripStatus);
     };
   }, []);
 
@@ -172,6 +190,7 @@ export default function StudentDashboard() {
   useEffect(() => {
     if (!selectedBusId) {
       setLiveData(null);
+      setDailySchedule(null);
       return;
     }
     fetchBusLiveStatus(selectedBusId);
@@ -186,7 +205,12 @@ export default function StudentDashboard() {
       socket.emit('leave_bus', selectedBusId);
       clearInterval(poll);
     };
-  }, [selectedBusId, viewDirection, selectedStopId]);
+  }, [selectedBusId, selectedStopId]);
+
+  useEffect(() => {
+    if (!selectedBusId) return;
+    fetchDailySchedule(selectedBusId, selectedDate, schedulePeriod, selectedStopId);
+  }, [selectedBusId, selectedDate, schedulePeriod, selectedStopId]);
 
   const fetchColleges = async () => {
     try {
@@ -225,19 +249,36 @@ export default function StudentDashboard() {
   const fetchBusLiveStatus = async (busId) => {
     try {
       const res = await busAPI.getLiveLocation(busId, {
-        direction: viewDirection,
         stopId: selectedStopId || undefined,
       });
       if (res.data.success) {
         setLiveData(res.data);
-        if (res.data.trip?.tripType === 'evening_drop') {
-          setViewDirection('college_to_stops');
-        } else if (res.data.trip?.tripType === 'morning_pickup') {
-          setViewDirection('stops_to_college');
-        }
       }
     } catch (e) {
       console.warn('Error loading live bus telemetry:', e);
+    }
+  };
+
+  const fetchDailySchedule = async (busId, dateKey, period, stopId) => {
+    if (!busId) return;
+    setScheduleLoading(true);
+    try {
+      const res = await scheduleAPI.getDaily({
+        busId,
+        date: dateKey || undefined,
+        period,
+        stopId: stopId || undefined,
+      });
+      if (res.data.success) {
+        setDailySchedule(res.data);
+        if (!dateKey && res.data.selectedDate) {
+          setSelectedDate(res.data.selectedDate);
+        }
+      }
+    } catch (e) {
+      console.warn('Error loading daily schedule:', e);
+    } finally {
+      setScheduleLoading(false);
     }
   };
 
@@ -261,9 +302,6 @@ export default function StudentDashboard() {
         if (res.data.assignedStop?._id) {
           setSelectedStopId((prev) => prev || res.data.assignedStop._id);
         }
-        if (res.data.activeTrip?.tripType) {
-          setViewDirection(getDefaultTravelDirection(res.data.activeTrip));
-        }
       }
     } catch (e) {
       setError('Failed to load your student dashboard. Please try refreshing.');
@@ -282,6 +320,9 @@ export default function StudentDashboard() {
         fetchDashboard(),
         fetchAnnouncements(),
         selectedBusId ? fetchBusLiveStatus(selectedBusId) : Promise.resolve(),
+        selectedBusId
+          ? fetchDailySchedule(selectedBusId, selectedDate, schedulePeriod, selectedStopId)
+          : Promise.resolve(),
       ]);
     } catch (e) {
       setError('Could not refresh live transit telemetry. Please try again.');
@@ -344,25 +385,55 @@ export default function StudentDashboard() {
   const activeTrip =
     liveData?.trip ||
     (data?.activeTrip && String(data?.bus?._id) === String(bus?._id) ? data.activeTrip : null);
+  const liveJourney = dailySchedule?.liveJourney || null;
+  const scheduledConfig = dailySchedule?.scheduled || null;
+
   const isTripStarted = Boolean(
     liveData?.tripStarted ||
+      liveJourney?.isTripStarted ||
       (activeTrip && ['in_progress', 'delayed'].includes(activeTrip.status)) ||
       bus?.status === 'on_trip'
   );
-  const effectiveDirection = activeTrip
-    ? activeTrip.tripType === 'evening_drop'
-      ? 'college_to_stops'
-      : 'stops_to_college'
-    : viewDirection;
+  const effectiveDirection =
+    liveData?.tripDirection ||
+    liveJourney?.direction ||
+    activeTrip?.direction ||
+    scheduledConfig?.direction ||
+    (schedulePeriod === 'evening' ? 'college_to_stops' : 'stops_to_college');
 
   const orderedRoute = useMemo(
     () => getOrderedRouteSequence(route, effectiveDirection, collegeObj),
     [route, effectiveDirection, collegeObj]
   );
 
-  const routeStops = orderedRoute.stops;
-  const liveLoc = isTripStarted ? liveData?.location : null;
-  const gpsStatus = liveData?.gpsStatus || (isTripStarted ? 'offline' : 'offline');
+  const customTripStops = isTripStarted
+    ? liveData?.customStops?.length >= 2
+      ? liveData.customStops
+      : liveJourney?.customStops?.length >= 2
+      ? liveJourney.customStops
+      : activeTrip?.customStops?.length >= 2
+      ? activeTrip.customStops
+      : null
+    : null;
+
+  const routeStops = useMemo(() => {
+    if (customTripStops) {
+      return customTripStops.map((cs, idx) => ({
+        order: cs.order || idx + 1,
+        stop: {
+          _id: cs.stop || `custom_${idx}`,
+          name: cs.name,
+          area: cs.area || '',
+          latitude: cs.latitude,
+          longitude: cs.longitude,
+        },
+      }));
+    }
+    return orderedRoute.stops;
+  }, [customTripStops, orderedRoute.stops]);
+
+  const liveLoc = isTripStarted ? liveData?.location || liveJourney?.busLocation : null;
+  const gpsStatus = liveData?.gpsStatus || liveJourney?.gpsStatus || 'offline';
   const hasRealGps = Boolean(
     isTripStarted &&
       liveData?.etaReliable !== false &&
@@ -370,9 +441,18 @@ export default function StudentDashboard() {
       typeof liveLoc?.latitude === 'number' &&
       typeof liveLoc?.longitude === 'number'
   );
+  const etaAvailable = Boolean(hasRealGps && (liveData?.etaAvailable || liveJourney?.etaAvailable));
+  const passedStopIdSet = useMemo(
+    () => new Set((liveData?.passedStopIds || liveJourney?.passedStopIds || []).map(String)),
+    [liveData?.passedStopIds, liveJourney?.passedStopIds]
+  );
 
   const driver = liveData?.driver || bus?.assignedDriver;
-  const upcomingStops = hasRealGps ? liveData?.upcomingStops || [] : [];
+  const upcomingStops = hasRealGps
+    ? liveData?.upcomingStops?.length
+      ? liveData.upcomingStops
+      : liveJourney?.upcomingStops || []
+    : [];
 
   const targetRouteStop = useMemo(() => {
     if (selectedStopId) {
@@ -418,8 +498,17 @@ export default function StudentDashboard() {
           destLng: targetStop.longitude,
           mode: travelMode,
         });
-        if (!cancelled && res.data?.success) {
-          setModeRouteData(res.data);
+        if (!cancelled) {
+          if (res.data?.success && res.data?.etaAvailable !== false) {
+            setModeRouteData(res.data);
+            setModeError('');
+          } else {
+            setModeRouteData(res.data || null);
+            setModeError(
+              res.data?.message ||
+                'Google Maps routing is currently unavailable for student travel ETA.'
+            );
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -440,17 +529,22 @@ export default function StudentDashboard() {
     };
   }, [geoStatus, studentCoords?.latitude, studentCoords?.longitude, targetStop?._id, targetStop?.latitude, targetStop?.longitude, travelMode]);
 
-  // Schedule & Departed Status (strictly today's local date, NEVER shifts to tomorrow!)
+  // Schedule & Departed Status (strictly anchored to selected service date, NEVER shifts to tomorrow!)
   const backendSchedule = liveData?.scheduleStatus || data?.scheduleStatus || null;
   const departureEvaluation = useMemo(() => {
+    const targetSchedStop = (scheduledConfig?.stopTimings || []).find(
+      (st) => String(st.stopId) === String(targetStop?._id)
+    );
     const baseTimeStr =
-      effectiveDirection === 'college_to_stops'
+      targetSchedStop?.scheduledTimeFormatted ||
+      scheduledConfig?.departureTimeFormatted ||
+      (schedulePeriod === 'evening'
         ? route?.eveningDepartureTime || '4:35 PM'
-        : route?.morningPickupTime || '8:00 AM';
+        : route?.morningPickupTime || '8:00 AM');
 
     const targetIndex = routeStops.findIndex((s) => String(s.stop?._id) === String(targetStop?._id));
     let stopOffset = 0;
-    if (targetIndex > 0) {
+    if (!targetSchedStop?.scheduledTimeFormatted && targetIndex > 0) {
       if (Array.isArray(orderedRoute.legDurations) && orderedRoute.legDurations.length >= targetIndex) {
         stopOffset = orderedRoute.legDurations
           .slice(0, targetIndex)
@@ -460,14 +554,16 @@ export default function StudentDashboard() {
       }
     }
 
-    // Never call setDate(+1); keep strictly anchored to TODAY
     const todayScheduledStopDate = parseTimeStringToday(baseTimeStr, stopOffset);
 
     let busDeparted = false;
-    if (backendSchedule && backendSchedule.travelDirection === effectiveDirection) {
+    if (dailySchedule?.isToday && liveJourney) {
+      busDeparted = Boolean(
+        liveJourney.busDeparted || ['departed', 'completed', 'cancelled'].includes(liveJourney.status)
+      );
+    } else if (backendSchedule && backendSchedule.travelDirection === effectiveDirection) {
       busDeparted = Boolean(backendSchedule.busDeparted);
     } else if (isTripStarted) {
-      // Check if active bus has already moved past student's stop
       const stopOrd = targetRouteStop?.order || targetIndex + 1;
       if (stopOrd > 0 && Number.isFinite(activeTrip?.currentStopIndex) && activeTrip.currentStopIndex > stopOrd) {
         busDeparted = true;
@@ -479,12 +575,12 @@ export default function StudentDashboard() {
     let busArrivalDate = null;
     let arrivalSource = 'scheduled';
 
-    if (hasRealGps && targetStopLiveEta) {
+    if (hasRealGps && etaAvailable && targetStopLiveEta && Number.isFinite(targetStopLiveEta.etaMinutes)) {
       busArrivalDate = targetStopLiveEta.estimatedArrivalIso
         ? new Date(targetStopLiveEta.estimatedArrivalIso)
         : new Date(nowMs + targetStopLiveEta.etaMinutes * 60000);
       arrivalSource = 'live';
-    } else if (!isTripStarted && !busDeparted && todayScheduledStopDate) {
+    } else if (!isTripStarted && !busDeparted && todayScheduledStopDate && (dailySchedule?.isToday ?? true)) {
       busArrivalDate = todayScheduledStopDate;
       arrivalSource = 'scheduled';
     }
@@ -496,6 +592,10 @@ export default function StudentDashboard() {
       todayScheduledStopDate,
     };
   }, [
+    dailySchedule?.isToday,
+    liveJourney,
+    scheduledConfig,
+    schedulePeriod,
     effectiveDirection,
     route?.morningPickupTime,
     route?.eveningDepartureTime,
@@ -507,6 +607,7 @@ export default function StudentDashboard() {
     isTripStarted,
     activeTrip?.currentStopIndex,
     hasRealGps,
+    etaAvailable,
     targetStopLiveEta,
     nowMs,
   ]);
@@ -669,32 +770,9 @@ export default function StudentDashboard() {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {!activeTrip && (
-              <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px] font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setViewDirection('stops_to_college')}
-                  className={`px-2.5 py-1 rounded-lg transition ${
-                    effectiveDirection === 'stops_to_college'
-                      ? 'bg-white text-campus-navy shadow-xs font-bold'
-                      : 'text-campus-muted'
-                  }`}
-                >
-                  Stops → College
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewDirection('college_to_stops')}
-                  className={`px-2.5 py-1 rounded-lg transition ${
-                    effectiveDirection === 'college_to_stops'
-                      ? 'bg-white text-campus-navy shadow-xs font-bold'
-                      : 'text-campus-muted'
-                  }`}
-                >
-                  College → Stops
-                </button>
-              </div>
-            )}
+            <span className="px-2.5 py-1 rounded-full bg-slate-100 border border-campus-border text-[11px] font-semibold text-campus-navy">
+              {effectiveDirection === 'college_to_stops' ? 'College → End Stop' : 'End Stop → College'}
+            </span>
             <Link
               to="/student/tracking"
               className="text-xs font-semibold text-campus-royal hover:underline flex items-center gap-1 shrink-0"
@@ -771,6 +849,195 @@ export default function StudentDashboard() {
             </select>
           </div>
         </div>
+      </div>
+
+      {/* 7-Day Calendar Strip + Morning/Evening Schedule & Live Journey Status (Module 2) */}
+      <div className="bg-white rounded-2xl p-5 sm:p-6 border border-campus-border shadow-soft space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-campus-navy flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-campus-royal" />
+              Daily Bus Timings & Live Journey
+            </h2>
+            <p className="text-xs text-campus-muted mt-0.5">
+              Today&apos;s schedule is shown by default (no automatic shift to tomorrow). Browse upcoming dates below.
+            </p>
+          </div>
+
+          {scheduleLoading && <LoadingSpinner size="xs" inline label="Updating schedule..." />}
+        </div>
+
+        {/* 7-Day Date Strip */}
+        {dailySchedule?.days?.length > 0 && (
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-7 gap-1.5 sm:gap-2">
+              {dailySchedule.days.map((d) => {
+                const active = d.dateKey === (selectedDate || dailySchedule.selectedDate);
+                return (
+                  <button
+                    key={d.dateKey}
+                    type="button"
+                    onClick={() => setSelectedDate(d.dateKey)}
+                    className={`flex flex-col items-center justify-center py-2 px-1 rounded-xl border text-center transition ${
+                      active
+                        ? 'bg-campus-navy text-white border-campus-navy shadow-sm'
+                        : 'bg-slate-50 text-campus-dark border-campus-border hover:bg-blue-50/60'
+                    }`}
+                  >
+                    <span className={`text-[10px] font-semibold uppercase ${active ? 'text-blue-200' : 'text-campus-muted'}`}>
+                      {d.isToday ? 'Today' : d.weekdayShort}
+                    </span>
+                    <span className="text-sm sm:text-base font-extrabold leading-tight mt-0.5">
+                      {d.dayNumber}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Right below 7-day strip: | Morning | Evening | Switch */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-campus-border text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => setSchedulePeriod('morning')}
+                  className={`px-4 py-1.5 rounded-lg transition ${
+                    schedulePeriod === 'morning'
+                      ? 'bg-white text-campus-navy shadow-xs'
+                      : 'text-campus-muted hover:text-campus-navy'
+                  }`}
+                >
+                  Morning
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSchedulePeriod('evening')}
+                  className={`px-4 py-1.5 rounded-lg transition ${
+                    schedulePeriod === 'evening'
+                      ? 'bg-white text-campus-navy shadow-xs'
+                      : 'text-campus-muted hover:text-campus-navy'
+                  }`}
+                >
+                  Evening
+                </button>
+              </div>
+
+              {scheduledConfig?.departureTimeFormatted && (
+                <div className="text-xs font-semibold text-campus-navy">
+                  {liveJourney?.isTripStarted && dailySchedule?.isToday ? (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                      Trip Started • Actual Departure: {liveJourney.actualDepartureFormatted || 'Just now'}
+                    </span>
+                  ) : liveJourney?.status === 'cancelled' && dailySchedule?.isToday ? (
+                    <span className="px-3 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                      Trip Cancelled
+                    </span>
+                  ) : (liveJourney?.busDeparted || liveJourney?.status === 'completed') && dailySchedule?.isToday ? (
+                    <span className="px-3 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                      Bus Left (Scheduled {scheduledConfig.departureTimeFormatted})
+                    </span>
+                  ) : (
+                    <span className="px-3 py-1 rounded-full bg-blue-50 text-campus-royal border border-blue-200">
+                      {dailySchedule?.isToday
+                        ? `Bus will leave at ${scheduledConfig.departureTimeFormatted}`
+                        : `Scheduled departure: ${scheduledConfig.departureTimeFormatted}`}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {dailySchedule && !dailySchedule.isDayActive ? (
+          <div className="p-4 rounded-xl bg-slate-50 border border-campus-border text-xs text-campus-muted text-center">
+            No {schedulePeriod} bus trip is scheduled on this date. Select another weekday or switch between Morning and Evening.
+          </div>
+        ) : scheduledConfig ? (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-campus-border">
+              <div>
+                <span className="text-campus-muted">College / Start Departure:</span>{' '}
+                <strong className="text-campus-navy text-sm">{scheduledConfig.departureTimeFormatted}</strong>
+                <span className="mx-2 text-slate-300">|</span>
+                <span className="text-campus-dark font-medium">
+                  {scheduledConfig.startingLocation} → {scheduledConfig.destination}
+                </span>
+              </div>
+              {liveJourney?.isTripStarted && dailySchedule?.isToday && (
+                <div className="text-[11px] font-semibold">
+                  {etaAvailable ? (
+                    <span className="text-emerald-700">Live Google Maps ETA active</span>
+                  ) : (
+                    <span className="text-amber-700">
+                      {liveData?.etaMessage || liveJourney?.etaMessage || 'Live Google ETA unavailable'}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {scheduledConfig.stopTimings?.length > 0 && (
+              <div className="overflow-x-auto rounded-xl border border-campus-border">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-campus-border text-campus-muted uppercase text-[10px]">
+                    <tr>
+                      <th className="px-3.5 py-2.5">#</th>
+                      <th className="px-3.5 py-2.5">Bus Stop</th>
+                      <th className="px-3.5 py-2.5">Scheduled Time</th>
+                      {liveJourney?.isTripStarted && dailySchedule?.isToday && (
+                        <th className="px-3.5 py-2.5">Live Journey / Google ETA</th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-campus-border">
+                    {scheduledConfig.stopTimings.map((st) => {
+                      const isPassed = passedStopIdSet.has(String(st.stopId));
+                      const liveStop = upcomingStops.find((u) => String(u.stopId) === String(st.stopId));
+                      const isMyStop = targetStop && String(targetStop._id) === String(st.stopId);
+                      return (
+                        <tr
+                          key={`${st.stopId}_${st.order}`}
+                          className={isMyStop ? 'bg-blue-50/50 font-semibold' : 'bg-white'}
+                        >
+                          <td className="px-3.5 py-2 text-campus-muted">{st.order}</td>
+                          <td className="px-3.5 py-2 text-campus-navy">
+                            {st.stopName}
+                            {isMyStop && (
+                              <span className="ml-2 px-1.5 py-0.5 text-[10px] rounded bg-campus-royal text-white">
+                                Your Stop
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2 font-mono font-bold text-campus-dark">
+                            {st.scheduledTimeFormatted}
+                          </td>
+                          {liveJourney?.isTripStarted && dailySchedule?.isToday && (
+                            <td className="px-3.5 py-2">
+                              {isPassed ? (
+                                <span className="text-slate-400 font-semibold">Passed</span>
+                              ) : liveStop && etaAvailable && Number.isFinite(liveStop.etaMinutes) ? (
+                                <span className="text-emerald-700 font-semibold">
+                                  ETA ~{liveStop.etaMinutes} min ({formatClock(new Date(liveStop.estimatedArrivalIso))}) •{' '}
+                                  {formatDistance(liveStop.distanceMeters)}
+                                </span>
+                              ) : (
+                                <span className="text-amber-700 text-[11px]">
+                                  {liveStop ? 'Google ETA unavailable' : 'Upcoming'}
+                                </span>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : null}
       </div>
 
       {/* Smart Departure Recommendations & Travel Mode Card */}
@@ -855,14 +1122,17 @@ export default function StudentDashboard() {
         {modeError && geoStatus === 'granted' && (
           <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center justify-between gap-2">
             <span>{modeError}</span>
-            {targetStop?.latitude && studentCoords && (
+            {(modeRouteData?.googleMapsUrl || (targetStop?.latitude && studentCoords)) && (
               <a
-                href={`https://www.google.com/maps/dir/?api=1&origin=${studentCoords.latitude},${studentCoords.longitude}&destination=${targetStop.latitude},${targetStop.longitude}&travelmode=${activeTravelModeObj.gMode}`}
+                href={
+                  modeRouteData?.googleMapsUrl ||
+                  `https://www.google.com/maps/dir/?api=1&origin=${studentCoords.latitude},${studentCoords.longitude}&destination=${targetStop.latitude},${targetStop.longitude}&travelmode=${activeTravelModeObj.gMode}`
+                }
                 target="_blank"
                 rel="noopener noreferrer"
                 className="font-bold text-campus-royal hover:underline inline-flex items-center gap-1 shrink-0"
               >
-                Open Google Maps <ExternalLink className="w-3 h-3" />
+                Check in Google Maps <ExternalLink className="w-3 h-3" />
               </a>
             )}
           </div>
@@ -1005,10 +1275,12 @@ export default function StudentDashboard() {
           <p className="text-[11px] text-campus-muted mt-1 flex items-center gap-1">
             <Compass className="w-3 h-3" />
             {hasRealGps
-              ? `${liveData?.direction || 'Moving'} • ${Math.round(liveLoc.speed || 0)} km/h`
+              ? `${liveData?.direction || 'En Route'} • ${
+                  effectiveDirection === 'college_to_stops' ? 'College → End Stop' : 'End Stop → College'
+                }`
               : effectiveDirection === 'college_to_stops'
-              ? 'College → Stops'
-              : 'Stops → College'}
+              ? 'College → End Stop'
+              : 'End Stop → College'}
           </p>
         </div>
 
@@ -1043,11 +1315,9 @@ export default function StudentDashboard() {
             {departureEvaluation.busDeparted
               ? 'Bus Left'
               : hasRealGps
-              ? targetStopLiveEta
+              ? etaAvailable && targetStopLiveEta && Number.isFinite(targetStopLiveEta.etaMinutes)
                 ? `${targetStopLiveEta.etaMinutes} Mins`
-                : activeTrip?.nextStop?.etaMinutes !== undefined
-                ? `${activeTrip.nextStop.etaMinutes} Mins`
-                : 'Live'
+                : 'ETA Unavailable'
               : isTripStarted
               ? 'GPS Outdated'
               : 'Not Started'}
@@ -1055,10 +1325,14 @@ export default function StudentDashboard() {
           <p className="text-[11px] text-campus-muted mt-1 truncate">
             {departureEvaluation.busDeparted
               ? 'Today’s bus has already departed'
-              : hasRealGps && targetStopLiveEta
-              ? `Remaining: ${formatDistance(targetStopLiveEta.distanceMeters)}${gpsStatus === 'stale' ? ' (GPS lagged)' : ''}`
+              : hasRealGps
+              ? etaAvailable && targetStopLiveEta
+                ? `Google Route: ${formatDistance(targetStopLiveEta.distanceMeters)}${gpsStatus === 'stale' ? ' (GPS lagged)' : ''}`
+                : liveData?.etaMessage || 'Configure Google Maps API key for live road ETA'
               : isTripStarted
               ? liveData?.gpsMessage || 'Awaiting fresh driver GPS'
+              : scheduledConfig?.departureTimeFormatted
+              ? `Bus will leave at ${scheduledConfig.departureTimeFormatted}`
               : 'Driver has not started the trip yet'}
           </p>
         </div>
@@ -1131,15 +1405,18 @@ export default function StudentDashboard() {
               routeStops.map((s, idx) => {
                 const stopObj = s.stop || s;
                 const isMyStop = targetStop && String(stopObj._id) === String(targetStop._id);
-                const isCurrentNext = hasRealGps && stopObj.name === activeTrip?.nextStop?.name;
+                const isPassed = hasRealGps && passedStopIdSet.has(String(stopObj._id));
+                const isCurrentNext = hasRealGps && !isPassed && stopObj.name === activeTrip?.nextStop?.name;
                 const liveStopEta = upcomingStops.find((u) => String(u.stopId) === String(stopObj._id));
 
                 return (
                   <div
                     key={`${stopObj._id || idx}_${s.order}`}
-                    onClick={() => stopObj._id && setSelectedStopId(stopObj._id)}
+                    onClick={() => stopObj._id && !String(stopObj._id).startsWith('custom_') && setSelectedStopId(stopObj._id)}
                     className={`p-3 rounded-xl border text-xs cursor-pointer transition ${
-                      isMyStop
+                      isPassed
+                        ? 'border-slate-200 bg-slate-50 opacity-70'
+                        : isMyStop
                         ? 'border-campus-royal bg-blue-50/50'
                         : isCurrentNext
                         ? 'border-campus-teal bg-teal-50/40'
@@ -1150,22 +1427,31 @@ export default function StudentDashboard() {
                       <span className="font-bold text-campus-navy">
                         {s.order}. {stopObj.name}
                       </span>
-                      {isMyStop && (
+                      {isPassed ? (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-200 text-slate-700 shrink-0">
+                          Passed
+                        </span>
+                      ) : isMyStop ? (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-campus-royal text-white shrink-0">
                           Your Stop
                         </span>
-                      )}
-                      {isCurrentNext && !isMyStop && (
+                      ) : isCurrentNext ? (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-campus-teal text-white shrink-0">
                           Next Stop
                         </span>
-                      )}
+                      ) : null}
                     </div>
-                    {hasRealGps && liveStopEta ? (
-                      <p className="text-[11px] text-campus-royal font-semibold mt-1">
-                        ETA ~{liveStopEta.etaMinutes} min ({formatClock(new Date(liveStopEta.estimatedArrivalIso))}) •{' '}
-                        {formatDistance(liveStopEta.distanceMeters)}
-                      </p>
+                    {hasRealGps && !isPassed && liveStopEta ? (
+                      etaAvailable && Number.isFinite(liveStopEta.etaMinutes) ? (
+                        <p className="text-[11px] text-campus-royal font-semibold mt-1">
+                          Google ETA ~{liveStopEta.etaMinutes} min ({formatClock(new Date(liveStopEta.estimatedArrivalIso))}) •{' '}
+                          {formatDistance(liveStopEta.distanceMeters)}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-amber-700 font-semibold mt-1">
+                          {liveData?.etaMessage || 'Live Google ETA unavailable'}
+                        </p>
+                      )
                     ) : (
                       stopObj.address && (
                         <p className="text-[11px] text-campus-muted mt-1 truncate">{stopObj.address}</p>

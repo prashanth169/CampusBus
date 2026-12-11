@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { analyticsAPI, authAPI } from '../../services/api';
 import LoadingSpinner from '../../components/LoadingSpinner';
+import NotificationPreferencesCard from '../../components/NotificationPreferencesCard';
 import { Settings, Database, Mail, MessageSquare, Map, CheckCircle2, AlertCircle, Lock, ShieldCheck } from 'lucide-react';
 
 export default function AdminSettings() {
@@ -222,6 +223,8 @@ export default function AdminSettings() {
           </div>
         </form>
       </div>
+
+      <NotificationPreferencesCard />
     </div>
   );
 }

@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import UniversalMap from '../../components/UniversalMap';
 import SearchableSelect from '../../components/SearchableSelect';
 import LocationPickerMap from '../../components/LocationPickerMap';
+import { CircularTimeField } from '../../components/CircularTimePicker';
 import { smartFuzzyFilter } from '../../utils/fuzzySearch';
 import {
   Compass,
@@ -569,23 +570,23 @@ export default function RouteManagement() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-campus-dark mb-1">Morning Pickup</label>
-                  <input
-                    type="text"
-                    required
+                  <CircularTimeField
+                    label="Morning Pickup"
+                    title="Set Morning Pickup Time"
                     value={formData.morningPickupTime}
-                    onChange={(e) => setFormData({ ...formData, morningPickupTime: e.target.value })}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border"
+                    onChange={({ formatted }) =>
+                      setFormData({ ...formData, morningPickupTime: formatted })
+                    }
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-campus-dark mb-1">Evening Departure</label>
-                  <input
-                    type="text"
-                    required
+                  <CircularTimeField
+                    label="Evening Departure"
+                    title="Set Evening Departure Time"
                     value={formData.eveningDepartureTime}
-                    onChange={(e) => setFormData({ ...formData, eveningDepartureTime: e.target.value })}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border"
+                    onChange={({ formatted }) =>
+                      setFormData({ ...formData, eveningDepartureTime: formatted })
+                    }
                   />
                 </div>
               </div>

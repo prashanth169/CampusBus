@@ -2,8 +2,14 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%232563EB%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22><rect x=%223%22 y=%223%22 width=%2218%22 height=%2216%22 rx=%222%22/><path d=%22M6 8h12%22/><path d=%22M6 12h12%22/><circle cx=%227%22 cy=%2219%22 r=%222%22/><circle cx=%2217%22 cy=%2219%22 r=%222%22/></svg>" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/icons/icon-192.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0F294A" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="CampusBus" />
     <title>Campus Bus Mate – Multi-College Bus Management & Tracking</title>
     <!-- Inter Font -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -11,8 +17,54 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <!-- Leaflet CSS -->
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <style>
+      #cb-launch-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        background: radial-gradient(circle at 50% 35%, #1E40AF 0%, #0F294A 70%);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        color: #FFFFFF;
+        transition: opacity 0.35s ease, visibility 0.35s ease;
+      }
+      #cb-launch-splash.cb-splash-hide {
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+      }
+      .cb-splash-badge {
+        width: 88px;
+        height: 88px;
+        border-radius: 24px;
+        background: rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 20px 45px rgba(0, 0, 0, 0.35);
+        animation: cbPulse 1.4s ease-in-out infinite;
+      }
+      @keyframes cbPulse {
+        0%, 100% { transform: scale(1); }
+        50% { transform: scale(1.05); }
+      }
+    </style>
   </head>
   <body class="bg-campus-bg text-campus-dark antialiased selection:bg-campus-royal selection:text-white">
+    <div id="cb-launch-splash" aria-hidden="true">
+      <div class="cb-splash-badge">
+        <img src="/icons/icon-192.png" alt="CampusBus" width="64" height="64" style="border-radius: 16px;" />
+      </div>
+      <div style="margin-top: 18px; font-family: Inter, system-ui, sans-serif; font-size: 22px; font-weight: 800; letter-spacing: -0.02em;">
+        CampusBus
+      </div>
+      <div style="margin-top: 4px; font-family: Inter, system-ui, sans-serif; font-size: 12px; color: #93C5FD; font-weight: 500;">
+        Smart Multi-College Transit
+      </div>
+    </div>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
