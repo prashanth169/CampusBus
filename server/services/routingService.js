@@ -1141,7 +1141,13 @@ async function calculateStudentTravelEta({ originLat, originLng, destLat, destLn
       let geometry = [];
       for (const step of leg?.steps || []) {
         if (step.polyline?.points) {
-          geometry.push(...decodeGooglePolyline(step.polyline.points));
+          const decoded = decodeGooglePolyline(step.polyline.points);
+          for (const pt of decoded) {
+            const last = geometry[geometry.length - 1];
+            if (!last || last[0] !== pt[0] || last[1] !== pt[1]) {
+              geometry.push(pt);
+            }
+          }
         }
       }
       if (geometry.length < 2 && topRoute.overview_polyline?.points) {

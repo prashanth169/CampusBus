@@ -105,7 +105,7 @@ async function inferCollegeFromEmail(email) {
   return null;
 }
 
-const issueGoogleRegistrationToken = (payload, extras = {}) => {
+const issueGoogleRegistrationToken = (payload) => {
   return jwt.sign(
     {
       purpose: 'google_registration',
@@ -113,24 +113,11 @@ const issueGoogleRegistrationToken = (payload, extras = {}) => {
       email: String(payload.email || '').toLowerCase().trim(),
       name: payload.name || '',
       avatar: payload.picture || '',
-      ...(extras.existingUserId ? { existingUserId: String(extras.existingUserId) } : {}),
     },
     JWT_SECRET,
     { expiresIn: '20m' }
   );
 };
-
-function isStudentProfileComplete(user, student) {
-  if (!user || !student) return false;
-  const hasName = Boolean(user.fullName && user.fullName.trim().length >= 2);
-  const hasMobile = Boolean(user.mobileNumber && validateMobile(user.mobileNumber));
-  const hasCollege = Boolean(user.collegeId || student.collegeId);
-  const roll = String(student.rollNumber || '').trim();
-  const hasRealRoll = Boolean(roll && !/^CBM-/i.test(roll));
-  const dept = String(student.department || '').trim();
-  const hasRealDept = Boolean(dept && dept.toLowerCase() !== 'general');
-  return hasName && hasMobile && hasCollege && hasRealRoll && hasRealDept;
-}
 
 const verifyGoogleRegistrationToken = (regToken) => {
   const decoded = jwt.verify(regToken, JWT_SECRET);
@@ -209,12 +196,13 @@ async function fetchUserProfile(user) {
  */
 exports.getAuthConfig = (req, res) => {
   const googleClientId = process.env.GOOGLE_CLIENT_ID || null;
+  const browserMapsKey = process.env.GOOGLE_MAPS_BROWSER_KEY || null;
   return res.status(200).json({
     success: true,
     googleAuthEnabled: Boolean(googleClientId),
     googleClientId,
     googleMapsEnabled: isGoogleMapsConfigured(),
-    googleMapsApiKey: isGoogleMapsConfigured() ? process.env.GOOGLE_MAPS_API_KEY : null,
+    googleMapsApiKey: browserMapsKey,
   });
 };
 
@@ -699,36 +687,6 @@ exports.googleAuth = async (req, res) => {
       user.lastLogin = new Date();
       await user.save();
 
-      if (user.role === 'student') {
-        const studentDoc = await Student.findOne({ user: user._id });
-        if (!isStudentProfileComplete(user, studentDoc)) {
-          const existingRoll = String(studentDoc?.rollNumber || '').trim();
-          const existingDept = String(studentDoc?.department || '').trim();
-          const googleRegistrationToken = issueGoogleRegistrationToken(payload, {
-            existingUserId: user._id,
-          });
-          return res.status(200).json({
-            success: true,
-            isNewUser: false,
-            isIncompleteProfile: true,
-            registrationRequired: true,
-            role: 'student',
-            googleRegistrationToken,
-            inferredCollegeId: user.collegeId || studentDoc?.collegeId || null,
-            googleProfile: {
-              email: normalizedEmail,
-              fullName: user.fullName || payload.name || '',
-              mobileNumber: user.mobileNumber || '',
-              rollNumber: existingRoll && !/^CBM-/i.test(existingRoll) ? existingRoll : '',
-              department: existingDept && existingDept.toLowerCase() !== 'general' ? existingDept : '',
-              year: studentDoc?.year || '1st Year',
-              avatar: user.avatar || payload.picture || '',
-            },
-            message: 'Please complete your required student details to access the student dashboard.',
-          });
-        }
-      }
-
       const token = generateToken(user);
       const profile = await fetchUserProfile(user);
 
@@ -810,7 +768,6 @@ exports.completeGoogleStudentRegistration = async (req, res) => {
           email: decoded.email,
           name: decoded.name,
           picture: decoded.avatar,
-          existingUserId: decoded.existingUserId || null,
         };
       } catch (err) {
         return res.status(401).json({
@@ -868,24 +825,17 @@ exports.completeGoogleStudentRegistration = async (req, res) => {
     const cleanedMobile = mobileNumber.trim();
     const normalizedRoll = rollNumber.toUpperCase().trim();
 
-    let user = await User.findOne({
+    const existingUser = await User.findOne({
       $or: [{ email: normalizedEmail }, { googleId: googleInfo.sub }],
     });
-
-    if (user && !googleInfo.existingUserId) {
-      const existingStudent = await Student.findOne({ user: user._id });
-      if (isStudentProfileComplete(user, existingStudent)) {
-        return res.status(409).json({
-          success: false,
-          message: 'An account with this Google account already exists. Please sign in instead.',
-        });
-      }
+    if (existingUser) {
+      return res.status(409).json({
+        success: false,
+        message: 'An account with this Google account already exists. Please sign in directly.',
+      });
     }
 
-    const mobileConflict = await User.findOne({
-      mobileNumber: cleanedMobile,
-      ...(user ? { _id: { $ne: user._id } } : {}),
-    });
+    const mobileConflict = await User.findOne({ mobileNumber: cleanedMobile });
     if (mobileConflict) {
       return res.status(409).json({
         success: false,
@@ -893,10 +843,7 @@ exports.completeGoogleStudentRegistration = async (req, res) => {
       });
     }
 
-    const dupRoll = await Student.findOne({
-      rollNumber: normalizedRoll,
-      ...(user ? { user: { $ne: user._id } } : {}),
-    });
+    const dupRoll = await Student.findOne({ rollNumber: normalizedRoll });
     if (dupRoll) {
       return res.status(409).json({
         success: false,
@@ -904,55 +851,36 @@ exports.completeGoogleStudentRegistration = async (req, res) => {
       });
     }
 
-    if (!user) {
-      user = new User({
-        fullName: fullName.trim(),
-        email: normalizedEmail,
-        mobileNumber: cleanedMobile,
-        googleId: googleInfo.sub,
-        authProvider: 'google',
-        role: 'student',
-        collegeId: college._id,
-        collegeName: college.collegeName,
-        avatar: googleInfo.picture || '',
-        emailVerified: true,
-        approvalStatus: 'approved',
-        isActive: true,
-        lastLogin: new Date(),
-      });
-    } else {
-      user.fullName = fullName.trim();
-      user.mobileNumber = cleanedMobile;
-      if (!user.googleId) user.googleId = googleInfo.sub;
-      user.collegeId = college._id;
-      user.collegeName = college.collegeName;
-      user.emailVerified = true;
-      user.isActive = true;
-      user.lastLogin = new Date();
-    }
+    const user = new User({
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+      mobileNumber: cleanedMobile,
+      googleId: googleInfo.sub,
+      authProvider: 'google',
+      role: 'student',
+      collegeId: college._id,
+      collegeName: college.collegeName,
+      avatar: googleInfo.picture || '',
+      emailVerified: true,
+      approvalStatus: 'approved',
+      isActive: true,
+      lastLogin: new Date(),
+    });
     await user.save();
 
-    let student = await Student.findOne({ user: user._id });
-    if (!student) {
-      student = new Student({
-        user: user._id,
-        collegeId: college._id,
-        rollNumber: normalizedRoll,
-        department: department.trim(),
-        year: year?.trim() || '1st Year',
-      });
-    } else {
-      student.collegeId = college._id;
-      student.rollNumber = normalizedRoll;
-      student.department = department.trim();
-      if (year && year.trim()) student.year = year.trim();
-    }
+    const student = new Student({
+      user: user._id,
+      collegeId: college._id,
+      rollNumber: normalizedRoll,
+      department: department.trim(),
+      year: year?.trim() || '1st Year',
+    });
     await student.save();
 
     const token = generateToken(user);
     const profile = await fetchUserProfile(user);
 
-    return res.status(googleInfo.existingUserId ? 200 : 201).json({
+    return res.status(201).json({
       success: true,
       message: 'Student account registered successfully with Google.',
       token,

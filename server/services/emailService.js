@@ -1,62 +1,58 @@
 const nodemailer = require('nodemailer');
 const axios = require('axios');
 
-const getSenderEmail = () => (process.env.EMAIL_USER || 'campusbusmate@gmail.com').trim();
+const getSenderAddress = () =>
+  (process.env.EMAIL_FROM || process.env.EMAIL_USER || 'campusbusmate@gmail.com').trim();
 
-const isGmailConfigured = () => {
-  const user = process.env.EMAIL_USER;
-  const pass = process.env.EMAIL_APP_PASSWORD;
+const getSmtpUser = () => (process.env.EMAIL_USER || '').trim();
+const getSmtpPass = () => String(process.env.EMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+
+const isSmtpConfigured = () => {
+  const user = getSmtpUser();
+  const pass = getSmtpPass();
   return Boolean(
     user &&
       pass &&
       !user.includes('your-email') &&
-      !pass.includes('YOUR_NEW_GMAIL_APP_PASSWORD') &&
+      !pass.includes('YOUR_') &&
       !pass.includes('placeholder')
   );
 };
 
 const isBrevoConfigured = () => {
   const key = (process.env.BREVO_API_KEY || '').trim();
-  return Boolean(key && !key.includes('your-') && !key.includes('placeholder'));
+  return Boolean(key && !key.includes('your-') && !key.includes('YOUR_') && !key.includes('placeholder'));
 };
 
-const isEmailConfigured = () => isGmailConfigured() || isBrevoConfigured();
+const isEmailConfigured = () => isSmtpConfigured() || isBrevoConfigured();
 
-function createGmailTransporter() {
-  if (!isGmailConfigured()) return null;
+function createSmtpTransporter() {
+  if (!isSmtpConfigured()) return null;
+  const host = (process.env.EMAIL_HOST || 'smtp.gmail.com').trim();
+  const port = Number(process.env.EMAIL_PORT) || 465;
   return nodemailer.createTransport({
-    host: 'smtp.gmail.com',
-    port: 465,
-    secure: true,
+    host,
+    port,
+    secure: port === 465,
     connectionTimeout: 10000,
     greetingTimeout: 10000,
     socketTimeout: 12000,
     auth: {
-      user: getSenderEmail(),
-      pass: String(process.env.EMAIL_APP_PASSWORD).replace(/\s+/g, ''),
+      user: getSmtpUser(),
+      pass: getSmtpPass(),
     },
   });
 }
 
-let transporter = createGmailTransporter();
-if (transporter) {
-  console.log(`[EmailService] Gmail SMTP configured for ${getSenderEmail()}.`);
-} else {
-  console.warn('[EmailService] Gmail SMTP credentials missing (EMAIL_USER / EMAIL_APP_PASSWORD).');
-}
-if (isBrevoConfigured()) {
-  console.log('[EmailService] Brevo HTTPS transactional mail relay available.');
-}
+let transporter = createSmtpTransporter();
 
-async function sendViaBrevoApi({ sender, recipientsArray, subject, text, html }) {
+async function sendViaBrevo({ sender, recipients, subject, text, html }) {
   const apiKey = (process.env.BREVO_API_KEY || '').trim();
-  if (!apiKey) return { success: false, error: 'Brevo API key not configured.', mocked: false };
-
-  const resp = await axios.post(
+  const response = await axios.post(
     'https://api.brevo.com/v3/smtp/email',
     {
       sender: { name: 'CampusBus', email: sender },
-      to: recipientsArray.map((email) => ({ email })),
+      to: recipients.map((email) => ({ email })),
       subject: `[CampusBus] ${subject}`,
       textContent: text,
       htmlContent: html || `<p>${String(text || '').replace(/\n/g, '<br/>')}</p>`,
@@ -70,88 +66,70 @@ async function sendViaBrevoApi({ sender, recipientsArray, subject, text, html })
     }
   );
 
-  const messageId = resp.data?.messageId;
+  const messageId = response.data?.messageId;
   if (!messageId) {
-    return { success: false, error: 'Brevo API did not confirm message submission.', mocked: false };
+    return { success: false, error: 'Transactional mail relay did not confirm delivery.', mocked: false };
   }
-  return {
-    success: true,
-    provider: 'brevo_api',
-    messageId,
-    mocked: false,
-  };
+  return { success: true, provider: 'brevo_api', messageId, mocked: false };
 }
 
 /**
- * Send real email through Gmail SMTP Nodemailer (primary), with Brevo HTTPS transactional relay
- * if Gmail SMTP fails or outbound SMTP ports/credentials are restricted on hosting.
- * Never fakes success with mock delivery.
+ * Send real email via Nodemailer SMTP (EMAIL_USER / EMAIL_APP_PASSWORD),
+ * with transactional HTTPS relay fallback (BREVO_API_KEY) for hosting compatibility.
+ * Never logs credentials or OTPs and never fakes success.
  */
 async function sendEmail({ to, subject, text, html }) {
   if (!to || (Array.isArray(to) && to.length === 0)) {
-    return { success: false, error: 'No recipient email address provided.', mocked: false };
+    return { success: false, error: 'Recipient email address is required.', mocked: false };
   }
 
-  const recipientsArray = (Array.isArray(to) ? to : String(to).split(','))
+  const recipients = (Array.isArray(to) ? to : String(to).split(','))
     .map((e) => e.trim())
     .filter(Boolean);
-  if (recipientsArray.length === 0) {
-    return { success: false, error: 'No valid recipient email address provided.', mocked: false };
+  if (recipients.length === 0) {
+    return { success: false, error: 'Valid recipient email address is required.', mocked: false };
   }
 
   if (!isEmailConfigured()) {
     return {
       success: false,
-      error: 'Email delivery is unavailable: configure EMAIL_USER/EMAIL_APP_PASSWORD or BREVO_API_KEY on the server.',
+      error: 'Email service not configured. Set EMAIL_USER/EMAIL_APP_PASSWORD or BREVO_API_KEY on the server.',
       mocked: false,
     };
   }
 
-  const sender = getSenderEmail();
-  let gmailError = null;
+  const sender = getSenderAddress();
+  let smtpError = null;
 
-  if (isGmailConfigured()) {
-    if (!transporter) transporter = createGmailTransporter();
+  if (isSmtpConfigured()) {
+    if (!transporter) transporter = createSmtpTransporter();
     try {
       const info = await transporter.sendMail({
         from: `"CampusBus" <${sender}>`,
-        to: recipientsArray.join(', '),
+        to: recipients.join(', '),
         subject: `[CampusBus] ${subject}`,
         text,
         html: html || `<p>${String(text || '').replace(/\n/g, '<br/>')}</p>`,
       });
-
       if (info && info.messageId) {
-        console.log(`[EmailService] Sent email via Gmail SMTP (${sender}) to ${recipientsArray.join(', ')}: ${info.messageId}`);
-        return {
-          success: true,
-          provider: 'gmail_smtp',
-          messageId: info.messageId,
-          mocked: false,
-        };
+        return { success: true, provider: 'smtp', messageId: info.messageId, mocked: false };
       }
-      gmailError = 'Gmail SMTP did not confirm message submission.';
-    } catch (error) {
-      gmailError = error.message;
-      console.error(`[EmailService] Gmail SMTP failed for ${recipientsArray.join(', ')}:`, error.message);
+      smtpError = 'SMTP server did not return a message ID.';
+    } catch (err) {
+      smtpError = err.message;
+      console.error(`[EmailService] SMTP delivery error for ${recipients[0]}: ${err.message}`);
     }
   }
 
-  // Real transactional HTTPS email delivery fallback via Brevo API
   if (isBrevoConfigured()) {
     try {
-      const brevoRes = await sendViaBrevoApi({ sender, recipientsArray, subject, text, html });
-      if (brevoRes.success) {
-        console.log(`[EmailService] Sent email via Brevo API (${sender}) to ${recipientsArray.join(', ')}: ${brevoRes.messageId}`);
-        return brevoRes;
-      }
-      return brevoRes;
-    } catch (brevoErr) {
-      const msg = brevoErr.response?.data?.message || brevoErr.message;
-      console.error(`[EmailService] Brevo API failed for ${recipientsArray.join(', ')}:`, msg);
+      return await sendViaBrevo({ sender, recipients, subject, text, html });
+    } catch (err) {
+      const relayErr = err.response?.data?.message || err.message;
+      console.error(`[EmailService] Relay delivery error for ${recipients[0]}: ${relayErr}`);
       return {
         success: false,
-        error: `Email delivery failed (Gmail: ${gmailError || 'unconfigured'}; Brevo: ${msg})`,
+        error: `Email delivery failed (${smtpError ? `SMTP: ${smtpError}; ` : ''}Relay: ${relayErr}).`,
         mocked: false,
       };
     }
@@ -159,14 +137,15 @@ async function sendEmail({ to, subject, text, html }) {
 
   return {
     success: false,
-    error: `Gmail SMTP delivery failed: ${gmailError || 'Unconfigured'}`,
+    error: `SMTP email delivery failed: ${smtpError || 'Invalid SMTP configuration.'}`,
     mocked: false,
   };
 }
 
 module.exports = {
   isEmailConfigured,
-  isGmailConfigured,
+  isGmailConfigured: isSmtpConfigured,
+  isSmtpConfigured,
   isBrevoConfigured,
   sendEmail,
 };

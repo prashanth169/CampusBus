@@ -1,7 +1,6 @@
 const crypto = require('crypto');
 const OtpRecord = require('../models/OtpRecord');
 const { sendEmail } = require('./emailService');
-const { sendSms, isSmsConfigured } = require('./smsService');
 
 const OTP_EXPIRY_MINUTES = Math.max(1, Number(process.env.OTP_EXPIRY_MINUTES) || 5);
 const OTP_RESEND_COOLDOWN_SECONDS = Math.max(15, Number(process.env.OTP_RESEND_COOLDOWN_SECONDS) || 60);
@@ -22,20 +21,26 @@ function timingSafeHexEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /**
- * Generate, store, and deliver a secure 6-digit OTP via Email (and MSG91 SMS if configured)
+ * Generate a cryptographically random 6-digit OTP, store its salted hash,
+ * enforce rate limits/cooldowns, and deliver via email. Never logs OTPs.
  */
-async function createAndSendOtp({ email, mobileNumber = null, purpose, userName = 'User' }) {
-  const normalizedEmail = email.toLowerCase().trim();
+async function createAndSendOtp({ email, purpose, userName = 'Student' }) {
+  const normalizedEmail = String(email || '').toLowerCase().trim();
   const now = new Date();
 
-  // Clean up stale expired OTP records older than 1 hour for this email
   await OtpRecord.deleteMany({
     email: normalizedEmail,
     expiresAt: { $lt: new Date(now.getTime() - 60 * 60 * 1000) },
   });
 
-  // Check rate limiting & resend cooldown
   const latest = await OtpRecord.findOne({ email: normalizedEmail, purpose }).sort({ createdAt: -1 });
   if (latest) {
     const secondsSinceLast = Math.floor((now.getTime() - new Date(latest.lastSentAt).getTime()) / 1000);
@@ -55,12 +60,11 @@ async function createAndSendOtp({ email, mobileNumber = null, purpose, userName 
       return {
         success: false,
         status: 429,
-        message: 'Too many OTP requests. Please try again after an hour.',
+        message: 'Too many OTP requests. Please try again later.',
       };
     }
   }
 
-  // Invalidate any previous unused OTPs for this email & purpose
   await OtpRecord.updateMany(
     { email: normalizedEmail, purpose, usedAt: null },
     { $set: { usedAt: now } }
@@ -76,7 +80,6 @@ async function createAndSendOtp({ email, mobileNumber = null, purpose, userName 
 
   const record = await OtpRecord.create({
     email: normalizedEmail,
-    mobileNumber: mobileNumber || null,
     purpose,
     otpHash,
     expiresAt,
@@ -85,50 +88,39 @@ async function createAndSendOtp({ email, mobileNumber = null, purpose, userName 
     lastSentAt: now,
   });
 
-  const purposeTitle =
-    purpose === 'password_reset'
-      ? 'Password Reset Verification Code'
-      : 'Email Verification OTP';
-
-  const purposeAction =
-    purpose === 'password_reset'
-      ? 'reset your Campus Bus Mate account password'
-      : 'verify your email and activate your Campus Bus Mate student account';
+  const isReset = purpose === 'password_reset';
+  const subjectTitle = isReset ? 'Password Reset Verification Code' : 'Email Verification OTP';
+  const actionLine = isReset
+    ? 'reset your CampusBus account password'
+    : 'verify your email address and activate your CampusBus account';
+  const safeName = escapeHtml(userName);
 
   const emailResult = await sendEmail({
     to: normalizedEmail,
-    subject: `${purposeTitle} - Campus Bus Mate`,
-    text: `Hello ${userName},\n\nYour 6-digit verification OTP to ${purposeAction} is: ${otp}\n\nThis OTP is valid for ${OTP_EXPIRY_MINUTES} minutes. Do not share this code with anyone.\n\nRegards,\nCampus Bus Mate Team`,
+    subject: `${subjectTitle} - CampusBus`,
+    text: `Hello ${userName},\n\nYour 6-digit verification OTP to ${actionLine} is: ${otp}\n\nThis code expires in ${OTP_EXPIRY_MINUTES} minutes. Do not share it with anyone.\n\nCampusBus Team`,
     html: `
-      <div style="font-family: 'Segoe UI', Inter, Arial, sans-serif; max-width: 560px; margin: 0 auto; border: 1px solid #E2E8F0; border-radius: 16px; overflow: hidden; background: #FFFFFF; box-shadow: 0 4px 12px rgba(20, 45, 78, 0.06);">
-        <div style="background: linear-gradient(135deg, #142D4E 0%, #1E40AF 100%); padding: 24px 28px; color: #FFFFFF;">
-          <p style="margin: 0; font-size: 12px; letter-spacing: 1.5px; text-transform: uppercase; opacity: 0.85; font-weight: 700;">Campus Bus Mate</p>
-          <h1 style="margin: 6px 0 0 0; font-size: 20px; font-weight: 700;">${purposeTitle}</h1>
+      <div style="font-family: Arial, sans-serif; max-width: 540px; margin: 0 auto; border: 1px solid #E2E8F0; border-radius: 14px; overflow: hidden; background: #FFFFFF;">
+        <div style="background: #142D4E; padding: 22px 26px; color: #FFFFFF;">
+          <div style="font-size: 11px; letter-spacing: 1.4px; text-transform: uppercase; opacity: 0.8; font-weight: 700;">CampusBus</div>
+          <h2 style="margin: 6px 0 0; font-size: 19px;">${subjectTitle}</h2>
         </div>
-        <div style="padding: 28px;">
-          <p style="color: #334155; font-size: 15px; margin: 0 0 12px 0;">Hello <strong>${userName}</strong>,</p>
-          <p style="color: #475569; font-size: 14px; line-height: 1.6; margin: 0 0 20px 0;">
-            Use the following 6-digit One-Time Password (OTP) to ${purposeAction}:
+        <div style="padding: 26px;">
+          <p style="color: #334155; font-size: 14px; margin: 0 0 12px;">Hello <strong>${safeName}</strong>,</p>
+          <p style="color: #475569; font-size: 14px; line-height: 1.5; margin: 0 0 18px;">
+            Enter the 6-digit OTP below to ${actionLine}:
           </p>
-          <div style="background: #F8FAFC; border: 2px dashed #2563EB; border-radius: 12px; padding: 18px; text-align: center; margin: 20px 0;">
-            <span style="font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #142D4E; font-family: 'Courier New', monospace;">${otp}</span>
+          <div style="background: #F8FAFC; border: 2px dashed #2563EB; border-radius: 10px; padding: 16px; text-align: center; margin: 16px 0;">
+            <span style="font-size: 30px; font-weight: 800; letter-spacing: 8px; color: #142D4E; font-family: monospace;">${otp}</span>
           </div>
-          <p style="color: #0F172A; font-size: 13px; font-weight: 600; margin: 16px 0 8px 0;">
-            Valid for ${OTP_EXPIRY_MINUTES} minutes only.
-          </p>
-          <p style="color: #64748B; font-size: 12px; line-height: 1.5; margin: 0;">
-            For your security, never share this code with anyone. If you did not initiate this request, you can safely ignore this email.
-          </p>
-        </div>
-        <div style="background: #F8FAFC; padding: 14px 28px; border-top: 1px solid #E2E8F0; color: #94A3B8; font-size: 11px;">
-          Sent by Campus Bus Mate (${process.env.EMAIL_USER || 'campusbusmate@gmail.com'})
+          <p style="color: #0F172A; font-size: 13px; font-weight: 600; margin: 14px 0 6px;">Valid for ${OTP_EXPIRY_MINUTES} minutes.</p>
+          <p style="color: #64748B; font-size: 12px; margin: 0;">If you did not request this code, please ignore this email.</p>
         </div>
       </div>
     `,
   });
 
   if (!emailResult.success) {
-    // Clean up record so user isn't penalized for SMTP failure
     await OtpRecord.findByIdAndDelete(record._id);
     return {
       success: false,
@@ -137,29 +129,21 @@ async function createAndSendOtp({ email, mobileNumber = null, purpose, userName 
     };
   }
 
-  let smsResult = null;
-  if (mobileNumber && isSmsConfigured()) {
-    smsResult = await sendSms({
-      mobiles: mobileNumber,
-      message: `Your Campus Bus Mate OTP is ${otp}. Valid for ${OTP_EXPIRY_MINUTES} mins.`,
-    });
-  }
-
   return {
     success: true,
     expiresAt,
     expiryMinutes: OTP_EXPIRY_MINUTES,
     cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
     emailSent: true,
-    smsSent: Boolean(smsResult?.success),
+    provider: emailResult.provider,
   };
 }
 
 /**
- * Verify an OTP record
+ * Verify a hashed OTP code enforcing expiration, max attempts, and single-use.
  */
 async function verifyOtp({ email, otp, purpose, markUsed = true, requireAlreadyVerified = false }) {
-  const normalizedEmail = email.toLowerCase().trim();
+  const normalizedEmail = String(email || '').toLowerCase().trim();
   const trimmedOtp = String(otp || '').trim();
 
   if (!trimmedOtp) {
@@ -200,7 +184,7 @@ async function verifyOtp({ email, otp, purpose, markUsed = true, requireAlreadyV
     return {
       success: false,
       status: 400,
-      message: 'This OTP has already been verified. Please request a new OTP if needed.',
+      message: 'This OTP has already been used. Please request a new OTP.',
     };
   }
 
@@ -220,12 +204,8 @@ async function verifyOtp({ email, otp, purpose, markUsed = true, requireAlreadyV
   }
 
   const now = new Date();
-  if (!record.verifiedAt) {
-    record.verifiedAt = now;
-  }
-  if (markUsed) {
-    record.usedAt = now;
-  }
+  if (!record.verifiedAt) record.verifiedAt = now;
+  if (markUsed) record.usedAt = now;
   await record.save();
 
   return { success: true, record };
