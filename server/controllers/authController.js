@@ -8,6 +8,7 @@ const { JWT_SECRET } = require('../middleware/auth');
 const { createAndSendOtp, verifyOtp } = require('../services/otpService');
 const { isGoogleMapsConfigured } = require('../services/routingService');
 const { validateEmail, validateMobile, validatePasswordStrength } = require('../utils/validators');
+const { getDepartmentsForCollege, isValidDepartmentForCollege } = require('../utils/collegeDepartments');
 
 const getGoogleClient = () => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
@@ -104,7 +105,7 @@ async function inferCollegeFromEmail(email) {
   return null;
 }
 
-const issueGoogleRegistrationToken = (payload) => {
+const issueGoogleRegistrationToken = (payload, extras = {}) => {
   return jwt.sign(
     {
       purpose: 'google_registration',
@@ -112,11 +113,24 @@ const issueGoogleRegistrationToken = (payload) => {
       email: String(payload.email || '').toLowerCase().trim(),
       name: payload.name || '',
       avatar: payload.picture || '',
+      ...(extras.existingUserId ? { existingUserId: String(extras.existingUserId) } : {}),
     },
     JWT_SECRET,
     { expiresIn: '20m' }
   );
 };
+
+function isStudentProfileComplete(user, student) {
+  if (!user || !student) return false;
+  const hasName = Boolean(user.fullName && user.fullName.trim().length >= 2);
+  const hasMobile = Boolean(user.mobileNumber && validateMobile(user.mobileNumber));
+  const hasCollege = Boolean(user.collegeId || student.collegeId);
+  const roll = String(student.rollNumber || '').trim();
+  const hasRealRoll = Boolean(roll && !/^CBM-/i.test(roll));
+  const dept = String(student.department || '').trim();
+  const hasRealDept = Boolean(dept && dept.toLowerCase() !== 'general');
+  return hasName && hasMobile && hasCollege && hasRealRoll && hasRealDept;
+}
 
 const verifyGoogleRegistrationToken = (regToken) => {
   const decoded = jwt.verify(regToken, JWT_SECRET);
@@ -234,6 +248,9 @@ exports.registerStudent = async (req, res) => {
     if (!collegeId) {
       return res.status(400).json({ success: false, message: 'Please select your college.' });
     }
+    if (!rollNumber || !rollNumber.trim()) {
+      return res.status(400).json({ success: false, message: 'Roll number is required.' });
+    }
     if (!password || !confirmPassword) {
       return res.status(400).json({ success: false, message: 'Password and confirm password are required.' });
     }
@@ -251,8 +268,20 @@ exports.registerStudent = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Selected college is invalid or inactive.' });
     }
 
+    const collegeDepts = getDepartmentsForCollege(college);
+    if (collegeDepts.length > 0 && (!department || !isValidDepartmentForCollege(college, department))) {
+      return res.status(400).json({
+        success: false,
+        message: `Please select a valid undergraduate department for ${college.collegeName}.`,
+      });
+    }
+    if (collegeDepts.length === 0 && (!department || !department.trim())) {
+      return res.status(400).json({ success: false, message: 'Department selection is required.' });
+    }
+
     const normalizedEmail = email.toLowerCase().trim();
     const cleanedMobile = mobileNumber.trim();
+    const normalizedRoll = rollNumber.toUpperCase().trim();
 
     const existingUser = await User.findOne({ email: normalizedEmail });
     if (existingUser) {
@@ -279,6 +308,14 @@ exports.registerStudent = async (req, res) => {
       return res.status(409).json({
         success: false,
         message: 'This mobile number is already registered to another account.',
+      });
+    }
+
+    const rollConflict = await Student.findOne({ rollNumber: normalizedRoll }).populate('user', 'email');
+    if (rollConflict && rollConflict.user?.email !== normalizedEmail) {
+      return res.status(409).json({
+        success: false,
+        message: 'A student with this roll number is already registered.',
       });
     }
 
@@ -662,6 +699,36 @@ exports.googleAuth = async (req, res) => {
       user.lastLogin = new Date();
       await user.save();
 
+      if (user.role === 'student') {
+        const studentDoc = await Student.findOne({ user: user._id });
+        if (!isStudentProfileComplete(user, studentDoc)) {
+          const existingRoll = String(studentDoc?.rollNumber || '').trim();
+          const existingDept = String(studentDoc?.department || '').trim();
+          const googleRegistrationToken = issueGoogleRegistrationToken(payload, {
+            existingUserId: user._id,
+          });
+          return res.status(200).json({
+            success: true,
+            isNewUser: false,
+            isIncompleteProfile: true,
+            registrationRequired: true,
+            role: 'student',
+            googleRegistrationToken,
+            inferredCollegeId: user.collegeId || studentDoc?.collegeId || null,
+            googleProfile: {
+              email: normalizedEmail,
+              fullName: user.fullName || payload.name || '',
+              mobileNumber: user.mobileNumber || '',
+              rollNumber: existingRoll && !/^CBM-/i.test(existingRoll) ? existingRoll : '',
+              department: existingDept && existingDept.toLowerCase() !== 'general' ? existingDept : '',
+              year: studentDoc?.year || '1st Year',
+              avatar: user.avatar || payload.picture || '',
+            },
+            message: 'Please complete your required student details to access the student dashboard.',
+          });
+        }
+      }
+
       const token = generateToken(user);
       const profile = await fetchUserProfile(user);
 
@@ -743,6 +810,7 @@ exports.completeGoogleStudentRegistration = async (req, res) => {
           email: decoded.email,
           name: decoded.name,
           picture: decoded.avatar,
+          existingUserId: decoded.existingUserId || null,
         };
       } catch (err) {
         return res.status(401).json({
@@ -776,26 +844,48 @@ exports.completeGoogleStudentRegistration = async (req, res) => {
     if (!collegeId) {
       return res.status(400).json({ success: false, message: 'Please select your college.' });
     }
+    if (!rollNumber || !rollNumber.trim()) {
+      return res.status(400).json({ success: false, message: 'Roll number is required.' });
+    }
 
     const college = await College.findOne({ _id: collegeId, status: 'approved', isActive: { $ne: false } });
     if (!college) {
       return res.status(400).json({ success: false, message: 'Selected college is invalid or inactive.' });
     }
 
-    const normalizedEmail = googleInfo.email.toLowerCase().trim();
-    const cleanedMobile = mobileNumber.trim();
-
-    const existingUser = await User.findOne({
-      $or: [{ email: normalizedEmail }, { googleId: googleInfo.sub }],
-    });
-    if (existingUser) {
-      return res.status(409).json({
+    const collegeDepts = getDepartmentsForCollege(college);
+    if (collegeDepts.length > 0 && (!department || !isValidDepartmentForCollege(college, department))) {
+      return res.status(400).json({
         success: false,
-        message: 'An account with this Google account already exists. Please sign in instead.',
+        message: `Please select a valid undergraduate department for ${college.collegeName}.`,
       });
     }
+    if (collegeDepts.length === 0 && (!department || !department.trim())) {
+      return res.status(400).json({ success: false, message: 'Department is required.' });
+    }
 
-    const mobileConflict = await User.findOne({ mobileNumber: cleanedMobile });
+    const normalizedEmail = googleInfo.email.toLowerCase().trim();
+    const cleanedMobile = mobileNumber.trim();
+    const normalizedRoll = rollNumber.toUpperCase().trim();
+
+    let user = await User.findOne({
+      $or: [{ email: normalizedEmail }, { googleId: googleInfo.sub }],
+    });
+
+    if (user && !googleInfo.existingUserId) {
+      const existingStudent = await Student.findOne({ user: user._id });
+      if (isStudentProfileComplete(user, existingStudent)) {
+        return res.status(409).json({
+          success: false,
+          message: 'An account with this Google account already exists. Please sign in instead.',
+        });
+      }
+    }
+
+    const mobileConflict = await User.findOne({
+      mobileNumber: cleanedMobile,
+      ...(user ? { _id: { $ne: user._id } } : {}),
+    });
     if (mobileConflict) {
       return res.status(409).json({
         success: false,
@@ -803,48 +893,66 @@ exports.completeGoogleStudentRegistration = async (req, res) => {
       });
     }
 
-    if (rollNumber && rollNumber.trim()) {
-      const dupRoll = await Student.findOne({ rollNumber: rollNumber.toUpperCase().trim() });
-      if (dupRoll) {
-        return res.status(409).json({
-          success: false,
-          message: 'A student with this roll number is already registered.',
-        });
-      }
+    const dupRoll = await Student.findOne({
+      rollNumber: normalizedRoll,
+      ...(user ? { user: { $ne: user._id } } : {}),
+    });
+    if (dupRoll) {
+      return res.status(409).json({
+        success: false,
+        message: 'A student with this roll number is already registered.',
+      });
     }
 
-    const user = new User({
-      fullName: fullName.trim(),
-      email: normalizedEmail,
-      mobileNumber: cleanedMobile,
-      googleId: googleInfo.sub,
-      authProvider: 'google',
-      role: 'student',
-      collegeId: college._id,
-      collegeName: college.collegeName,
-      avatar: googleInfo.picture || '',
-      emailVerified: true,
-      approvalStatus: 'approved',
-      isActive: true,
-      lastLogin: new Date(),
-    });
+    if (!user) {
+      user = new User({
+        fullName: fullName.trim(),
+        email: normalizedEmail,
+        mobileNumber: cleanedMobile,
+        googleId: googleInfo.sub,
+        authProvider: 'google',
+        role: 'student',
+        collegeId: college._id,
+        collegeName: college.collegeName,
+        avatar: googleInfo.picture || '',
+        emailVerified: true,
+        approvalStatus: 'approved',
+        isActive: true,
+        lastLogin: new Date(),
+      });
+    } else {
+      user.fullName = fullName.trim();
+      user.mobileNumber = cleanedMobile;
+      if (!user.googleId) user.googleId = googleInfo.sub;
+      user.collegeId = college._id;
+      user.collegeName = college.collegeName;
+      user.emailVerified = true;
+      user.isActive = true;
+      user.lastLogin = new Date();
+    }
     await user.save();
 
-    const student = new Student({
-      user: user._id,
-      collegeId: college._id,
-      department: department?.trim() || 'General',
-      year: year?.trim() || '1st Year',
-    });
-    if (rollNumber && rollNumber.trim()) {
-      student.rollNumber = rollNumber.toUpperCase().trim();
+    let student = await Student.findOne({ user: user._id });
+    if (!student) {
+      student = new Student({
+        user: user._id,
+        collegeId: college._id,
+        rollNumber: normalizedRoll,
+        department: department.trim(),
+        year: year?.trim() || '1st Year',
+      });
+    } else {
+      student.collegeId = college._id;
+      student.rollNumber = normalizedRoll;
+      student.department = department.trim();
+      if (year && year.trim()) student.year = year.trim();
     }
     await student.save();
 
     const token = generateToken(user);
     const profile = await fetchUserProfile(user);
 
-    return res.status(201).json({
+    return res.status(googleInfo.existingUserId ? 200 : 201).json({
       success: true,
       message: 'Student account registered successfully with Google.',
       token,

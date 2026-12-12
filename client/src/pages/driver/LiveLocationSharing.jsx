@@ -28,6 +28,7 @@ import {
 export default function LiveLocationSharing() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [direction, setDirection] = useState(() =>
     new Date().getHours() >= 12 ? 'college_to_stops' : 'stops_to_college'
   );
@@ -87,6 +88,7 @@ export default function LiveLocationSharing() {
   }, []);
 
   const fetchData = async () => {
+    setLoadError('');
     try {
       const res = await driverAPI.getMyDashboard();
       if (res.data.success) {
@@ -113,6 +115,7 @@ export default function LiveLocationSharing() {
       }
     } catch (e) {
       console.warn(e);
+      setLoadError(e.response?.data?.message || 'Unable to load driver GPS dashboard.');
     } finally {
       setLoading(false);
     }
@@ -348,20 +351,20 @@ export default function LiveLocationSharing() {
     }
   };
 
-  if (loading) {
-    return <LoadingSpinner fullScreen size="lg" label="Loading driver GPS console..." />;
-  }
-
   const activeTrip = data?.activeTrip;
   const bus = data?.bus;
   const route = data?.route;
   const effectiveDirection = activeTrip
     ? activeTrip.direction || getDefaultTravelDirection(activeTrip)
     : direction;
-  const orderedRoute = getOrderedRouteSequence(route, effectiveDirection, data?.college);
-  const stops = activeTrip
-    ? activeTrip.customStops?.length >= 2
-      ? activeTrip.customStops.map((cs, i) => ({
+  const orderedRoute = useMemo(
+    () => getOrderedRouteSequence(route, effectiveDirection, data?.college),
+    [route, effectiveDirection, data?.college]
+  );
+  const stops = useMemo(() => {
+    if (activeTrip) {
+      if (activeTrip.customStops?.length >= 2) {
+        return activeTrip.customStops.map((cs, i) => ({
           order: cs.order || i + 1,
           stop: {
             _id: cs.stop || `custom_${i}`,
@@ -370,10 +373,12 @@ export default function LiveLocationSharing() {
             latitude: cs.latitude,
             longitude: cs.longitude,
           },
-        }))
-      : orderedRoute.stops
-    : plannedStops.length > 0
-    ? plannedStops.map((ps, i) => ({
+        }));
+      }
+      return orderedRoute.stops;
+    }
+    if (plannedStops.length > 0) {
+      return plannedStops.map((ps, i) => ({
         order: i + 1,
         stop: {
           _id: ps.stop || `planned_${i}`,
@@ -382,8 +387,10 @@ export default function LiveLocationSharing() {
           latitude: ps.latitude,
           longitude: ps.longitude,
         },
-      }))
-    : orderedRoute.stops;
+      }));
+    }
+    return orderedRoute.stops;
+  }, [activeTrip, plannedStops, orderedRoute.stops]);
 
   const computedSegments = useMemo(() => {
     if (activeTrip?.routeSegments?.length > 0) return activeTrip.routeSegments;
@@ -403,6 +410,25 @@ export default function LiveLocationSharing() {
     }
     return segs;
   }, [activeTrip?.routeSegments, stops]);
+
+  if (loading) {
+    return <LoadingSpinner fullScreen size="lg" label="Loading driver GPS console..." />;
+  }
+
+  if (loadError) {
+    return (
+      <div className="bg-white p-6 rounded-2xl border border-rose-200 text-rose-700 text-xs flex items-center justify-between gap-4">
+        <span>{loadError}</span>
+        <button
+          type="button"
+          onClick={fetchData}
+          className="px-4 py-2 rounded-xl bg-campus-navy text-white font-semibold shrink-0"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">

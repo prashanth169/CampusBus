@@ -678,7 +678,13 @@ exports.getActiveTrips = async (req, res) => {
     const scopeCollegeId = resolveAdminCollegeScope(req, req.query.collegeId);
     const query = { status: { $in: ['in_progress', 'delayed'] } };
 
-    if (req.user?.role === 'admin') {
+    if (req.user?.role === 'driver') {
+      const driver = await Driver.findOne({ user: req.user._id });
+      if (!driver) {
+        return res.status(200).json({ success: true, total: 0, page: 1, totalPages: 1, trips: [] });
+      }
+      query.driver = driver._id;
+    } else if (req.user?.role === 'admin') {
       if (!scopeCollegeId) {
         return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
       }
@@ -719,7 +725,13 @@ exports.getTripHistory = async (req, res) => {
     const scopeCollegeId = resolveAdminCollegeScope(req, qCollegeId);
     const query = {};
 
-    if (req.user?.role === 'admin') {
+    if (req.user?.role === 'driver') {
+      const driver = await Driver.findOne({ user: req.user._id });
+      if (!driver) {
+        return res.status(200).json({ success: true, total: 0, page: 1, totalPages: 1, trips: [] });
+      }
+      query.driver = driver._id;
+    } else if (req.user?.role === 'admin') {
       if (!scopeCollegeId) {
         return res.status(403).json({ success: false, message: 'Admin account is not linked to a college.' });
       }

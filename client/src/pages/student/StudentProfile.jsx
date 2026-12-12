@@ -3,6 +3,7 @@ import { studentAPI, authAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import NotificationPreferencesCard from '../../components/NotificationPreferencesCard';
+import { getDepartmentsForCollege } from '../../utils/collegeDepartments';
 import { User, Bus, MapPin, ShieldCheck, Lock, Phone, Mail, CheckCircle2, AlertCircle, Save } from 'lucide-react';
 
 export default function StudentProfile() {
@@ -258,13 +259,28 @@ export default function StudentProfile() {
           </div>
           <div>
             <label className="block text-xs font-semibold text-campus-dark mb-1">Department</label>
-            <input
-              type="text"
-              value={editForm.department}
-              onChange={(e) => setEditForm({ ...editForm, department: e.target.value })}
-              placeholder="e.g. CSE"
-              className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
-            />
+            {getDepartmentsForCollege(data?.college).length > 0 ? (
+              <select
+                value={editForm.department}
+                onChange={(e) => setEditForm({ ...editForm, department: e.target.value })}
+                className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
+              >
+                <option value="">Select branch...</option>
+                {getDepartmentsForCollege(data?.college).map((dept) => (
+                  <option key={dept} value={dept}>
+                    {dept}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={editForm.department}
+                onChange={(e) => setEditForm({ ...editForm, department: e.target.value })}
+                placeholder="e.g. CSE"
+                className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-campus-royal/20 focus:border-campus-royal"
+              />
+            )}
           </div>
           <div>
             <label className="block text-xs font-semibold text-campus-dark mb-1">Academic Year</label>

@@ -5,6 +5,7 @@ import { useAuth } from '../../context/AuthContext';
 import SearchableSelect from '../../components/SearchableSelect';
 import GoogleSignInButton from '../../components/GoogleSignInButton';
 import LoadingSpinner from '../../components/LoadingSpinner';
+import { getDepartmentsForCollege } from '../../utils/collegeDepartments';
 import {
   Bus,
   User,
@@ -51,11 +52,11 @@ export default function Register() {
   const [formData, setFormData] = useState({
     fullName: initialGoogleOnboarding?.googleProfile?.fullName || '',
     email: initialGoogleOnboarding?.googleProfile?.email || initialVerifyEmail || '',
-    mobileNumber: '',
+    mobileNumber: initialGoogleOnboarding?.googleProfile?.mobileNumber || '',
     collegeId: initialGoogleOnboarding?.inferredCollegeId || '',
-    rollNumber: '',
-    department: 'General',
-    year: '1st Year',
+    rollNumber: initialGoogleOnboarding?.googleProfile?.rollNumber || '',
+    department: initialGoogleOnboarding?.googleProfile?.department || '',
+    year: initialGoogleOnboarding?.googleProfile?.year || '1st Year',
     password: '',
     confirmPassword: '',
   });
@@ -84,16 +85,44 @@ export default function Register() {
     return () => clearInterval(timer);
   }, [cooldown]);
 
+  const selectedCollegeObj = useMemo(
+    () => colleges.find((c) => String(c._id) === String(formData.collegeId)) || null,
+    [colleges, formData.collegeId]
+  );
+
+  const availableDepartments = useMemo(
+    () => getDepartmentsForCollege(selectedCollegeObj),
+    [selectedCollegeObj]
+  );
+
+  const handleCollegeChange = (val) => {
+    setFormData((prev) => ({
+      ...prev,
+      collegeId: val,
+      department: '',
+    }));
+  };
+
+  const isDepartmentValid = useMemo(() => {
+    if (!formData.collegeId) return false;
+    if (availableDepartments.length > 0) {
+      return availableDepartments.includes(formData.department);
+    }
+    return formData.department.trim().length > 0;
+  }, [formData.collegeId, formData.department, availableDepartments]);
+
   const isLocalFormValid = useMemo(() => {
     return (
       formData.fullName.trim().length >= 2 &&
       isValidEmail(formData.email) &&
       isValidMobile(formData.mobileNumber) &&
       Boolean(formData.collegeId) &&
+      formData.rollNumber.trim().length >= 2 &&
+      isDepartmentValid &&
       PASSWORD_RULES.every((r) => r.test(formData.password)) &&
       formData.password === formData.confirmPassword
     );
-  }, [formData]);
+  }, [formData, isDepartmentValid]);
 
   const isGoogleFormValid = useMemo(() => {
     return (
@@ -101,9 +130,11 @@ export default function Register() {
       formData.fullName.trim().length >= 2 &&
       isValidEmail(formData.email) &&
       isValidMobile(formData.mobileNumber) &&
-      Boolean(formData.collegeId)
+      Boolean(formData.collegeId) &&
+      formData.rollNumber.trim().length >= 2 &&
+      isDepartmentValid
     );
-  }, [googleOnboarding, formData]);
+  }, [googleOnboarding, formData, isDepartmentValid]);
 
   const handleRegister = async (e) => {
     e.preventDefault();
@@ -183,9 +214,13 @@ export default function Register() {
         setGoogleOnboarding(res);
         setFormData((prev) => ({
           ...prev,
-          fullName: prev.fullName || res.googleProfile?.fullName || '',
+          fullName: res.googleProfile?.fullName || prev.fullName || '',
           email: res.googleProfile?.email || '',
-          collegeId: prev.collegeId || res.inferredCollegeId || '',
+          mobileNumber: res.googleProfile?.mobileNumber || prev.mobileNumber || '',
+          collegeId: res.inferredCollegeId || prev.collegeId || '',
+          rollNumber: res.googleProfile?.rollNumber || prev.rollNumber || '',
+          department: res.googleProfile?.department || '',
+          year: res.googleProfile?.year || prev.year || '1st Year',
         }));
         setStep('google_complete');
       } else if (res.success && res.user) {
@@ -313,10 +348,66 @@ export default function Register() {
                   <SearchableSelect
                     options={colleges}
                     value={formData.collegeId}
-                    onChange={(val) => setFormData({ ...formData, collegeId: val })}
+                    onChange={handleCollegeChange}
                     placeholder="Search and select your college..."
                     searchPlaceholder="Filter colleges by name or city..."
                   />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-campus-dark mb-1">Roll Number *</label>
+                    <input
+                      type="text"
+                      required
+                      value={formData.rollNumber}
+                      onChange={(e) => setFormData({ ...formData, rollNumber: e.target.value })}
+                      placeholder="e.g. 1602-23-733-001"
+                      className="w-full px-3 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50/50 focus:bg-white uppercase focus:outline-none focus:border-campus-royal"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-campus-dark mb-1">Department *</label>
+                    {availableDepartments.length > 0 ? (
+                      <select
+                        required
+                        value={formData.department}
+                        onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                        className="w-full px-3 py-2.5 text-xs rounded-xl border border-campus-border bg-white focus:outline-none focus:border-campus-royal"
+                      >
+                        <option value="">Select branch...</option>
+                        {availableDepartments.map((dept) => (
+                          <option key={dept} value={dept}>
+                            {dept}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        required
+                        disabled={!formData.collegeId}
+                        value={formData.department}
+                        onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                        placeholder={formData.collegeId ? 'Enter branch / department' : 'Select college first'}
+                        className="w-full px-3 py-2.5 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white focus:outline-none disabled:opacity-60"
+                      />
+                    )}
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-campus-dark mb-1">Year</label>
+                    <select
+                      value={formData.year}
+                      onChange={(e) => setFormData({ ...formData, year: e.target.value })}
+                      className="w-full px-3 py-2.5 text-xs rounded-xl border border-campus-border bg-white"
+                    >
+                      {['1st Year', '2nd Year', '3rd Year', '4th Year'].map((yr) => (
+                        <option key={yr} value={yr}>
+                          {yr}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -527,30 +618,50 @@ export default function Register() {
                 <SearchableSelect
                   options={colleges}
                   value={formData.collegeId}
-                  onChange={(val) => setFormData({ ...formData, collegeId: val })}
+                  onChange={handleCollegeChange}
                   placeholder="Search and select your college..."
                 />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-campus-dark mb-1">Roll Number</label>
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Roll Number *</label>
                   <input
                     type="text"
+                    required
                     value={formData.rollNumber}
                     onChange={(e) => setFormData({ ...formData, rollNumber: e.target.value })}
-                    placeholder="Optional roll no."
+                    placeholder="Enter roll number"
                     className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border uppercase"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-campus-dark mb-1">Department</label>
-                  <input
-                    type="text"
-                    value={formData.department}
-                    onChange={(e) => setFormData({ ...formData, department: e.target.value })}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border"
-                  />
+                  <label className="block text-xs font-semibold text-campus-dark mb-1">Department *</label>
+                  {availableDepartments.length > 0 ? (
+                    <select
+                      required
+                      value={formData.department}
+                      onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border bg-white focus:outline-none focus:border-campus-royal"
+                    >
+                      <option value="">Select branch...</option>
+                      {availableDepartments.map((dept) => (
+                        <option key={dept} value={dept}>
+                          {dept}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      disabled={!formData.collegeId}
+                      value={formData.department}
+                      onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                      placeholder={formData.collegeId ? 'Enter branch / department' : 'Select college first'}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-campus-border bg-slate-50 focus:bg-white disabled:opacity-60"
+                    />
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-campus-dark mb-1">Year</label>

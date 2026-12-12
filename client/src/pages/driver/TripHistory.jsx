@@ -6,30 +6,29 @@ import { History, CheckCircle2, Clock, AlertTriangle, Calendar } from 'lucide-re
 export default function TripHistory() {
   const [trips, setTrips] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     fetchTrips();
   }, []);
 
   const fetchTrips = async () => {
+    setError('');
     try {
       const res = await tripAPI.getHistory({ limit: 30 });
       if (res.data.success) {
-        setTrips(res.data.trips);
+        setTrips(res.data.trips || []);
       }
     } catch (e) {
       console.error(e);
+      setError(e.response?.data?.message || 'Unable to load trip logs.');
     } finally {
       setLoading(false);
     }
   };
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center py-20">
-        <LoadingSpinner size="lg" text="Loading trip logs..." />
-      </div>
-    );
+    return <LoadingSpinner fullScreen size="lg" label="Loading trip logs..." />;
   }
 
   return (
@@ -43,6 +42,15 @@ export default function TripHistory() {
           Historical record of your trips, completion times, and logged delays.
         </p>
       </div>
+
+      {error && (
+        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center justify-between gap-2">
+          <span>{error}</span>
+          <button onClick={fetchTrips} className="font-bold underline">
+            Retry
+          </button>
+        </div>
+      )}
 
       <div className="bg-white rounded-2xl border border-campus-border shadow-soft overflow-hidden">
         <div className="p-4 sm:p-5 border-b border-campus-border">

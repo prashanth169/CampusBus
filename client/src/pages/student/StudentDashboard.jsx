@@ -580,9 +580,9 @@ export default function StudentDashboard() {
         ? new Date(targetStopLiveEta.estimatedArrivalIso)
         : new Date(nowMs + targetStopLiveEta.etaMinutes * 60000);
       arrivalSource = 'live';
-    } else if (!isTripStarted && !busDeparted && todayScheduledStopDate && (dailySchedule?.isToday ?? true)) {
+    } else if (!busDeparted && todayScheduledStopDate && (dailySchedule?.isToday ?? true)) {
       busArrivalDate = todayScheduledStopDate;
-      arrivalSource = 'scheduled';
+      arrivalSource = isTripStarted ? 'scheduled_fallback' : 'scheduled';
     }
 
     return {
@@ -632,23 +632,30 @@ export default function StudentDashboard() {
       };
     }
 
-    if (!busArrivalDate || !Number.isFinite(travelMinutes)) {
+    if (!busArrivalDate) {
       return {
         busDeparted: false,
         travelMeters,
         travelMinutes,
-        busArrivalDate,
+        busArrivalDate: null,
         arrivalSource: departureEvaluation.arrivalSource,
       };
     }
 
     const recommendedStopArrival = new Date(busArrivalDate.getTime() - 2 * 60000);
-    const recommendedDeparture = new Date(
-      recommendedStopArrival.getTime() - (Number.isFinite(travelSeconds) ? travelSeconds * 1000 : travelMinutes * 60000)
-    );
-    const secondsUntilLeave = Math.max(0, Math.floor((recommendedDeparture.getTime() - nowMs) / 1000));
     const secondsUntilBus = Math.max(0, Math.floor((busArrivalDate.getTime() - nowMs) / 1000));
-    const shouldLeaveNow = secondsUntilLeave <= 120 && secondsUntilBus > 0;
+    const hasTravelTiming = Number.isFinite(travelMinutes);
+    const recommendedDeparture = hasTravelTiming
+      ? new Date(
+          recommendedStopArrival.getTime() -
+            (Number.isFinite(travelSeconds) ? travelSeconds * 1000 : travelMinutes * 60000)
+        )
+      : null;
+    const secondsUntilLeave = recommendedDeparture
+      ? Math.max(0, Math.floor((recommendedDeparture.getTime() - nowMs) / 1000))
+      : null;
+    const shouldLeaveNow =
+      secondsUntilLeave !== null && secondsUntilLeave <= 120 && secondsUntilBus > 0;
 
     return {
       busDeparted: false,
@@ -660,7 +667,7 @@ export default function StudentDashboard() {
       recommendedDeparture,
       secondsUntilLeave,
       secondsUntilBus,
-      countdownText: formatHhMmSs(secondsUntilLeave),
+      countdownText: secondsUntilLeave !== null ? formatHhMmSs(secondsUntilLeave) : null,
       busCountdownText: formatHhMmSs(secondsUntilBus),
       shouldLeaveNow,
     };
@@ -1251,7 +1258,9 @@ export default function StudentDashboard() {
                       {formatClock(departureRecommendation.busArrivalDate)}
                     </span>
                     <span className="text-[10px] text-campus-teal font-mono font-bold block">
-                      Arrives in {departureRecommendation.busCountdownText || '—'}
+                      {departureRecommendation.busCountdownText
+                        ? `Arrives in ${departureRecommendation.busCountdownText}`
+                        : 'No scheduled arrival'}
                     </span>
                   </div>
 
@@ -1265,10 +1274,12 @@ export default function StudentDashboard() {
 
                   <div className="p-3 rounded-xl bg-campus-navy text-white border border-campus-navy">
                     <span className="text-[11px] text-slate-300 block">
-                      Leave Home ({formatClock(departureRecommendation.recommendedDeparture)})
+                      Leave Home ({departureRecommendation.recommendedDeparture ? formatClock(departureRecommendation.recommendedDeparture) : 'Google Maps Needed'})
                     </span>
                     <span className="font-mono font-bold text-sm text-teal-300 block mt-0.5">
-                      {departureRecommendation.secondsUntilLeave > 0
+                      {departureRecommendation.secondsUntilLeave === null
+                        ? 'Route ETA Unavailable'
+                        : departureRecommendation.secondsUntilLeave > 0
                         ? `Leave home in ${departureRecommendation.countdownText}`
                         : 'Leave home now!'}
                     </span>
