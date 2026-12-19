@@ -578,6 +578,32 @@ exports.updateTripIntermediateStops = async (req, res) => {
     const routeSegments = await generateSegmentDirections({ stops: sanitizedStops });
     trip.customStops = sanitizedStops;
     trip.routeSegments = routeSegments;
+
+    let liveProgress = null;
+    const busLoc = trip.bus?.currentLocation;
+    if (trip.status !== 'scheduled' && busLoc && typeof busLoc.latitude === 'number') {
+      liveProgress = await computeLiveTripProgress({
+        route: trip.route?.toObject ? trip.route.toObject() : trip.route,
+        trip,
+        latitude: busLoc.latitude,
+        longitude: busLoc.longitude,
+        heading: busLoc.heading || 0,
+        updatedAt: busLoc.updatedAt || new Date(),
+        now: new Date(),
+      });
+      if (liveProgress?.nextStopInfo) {
+        trip.nextStop = {
+          stopId: mongoose.Types.ObjectId.isValid(String(liveProgress.nextStopInfo.stopId || ''))
+            ? liveProgress.nextStopInfo.stopId
+            : null,
+          name: liveProgress.nextStopInfo.name,
+          etaMinutes: liveProgress.nextStopInfo.etaMinutes ?? null,
+          distanceMeters: liveProgress.nextStopInfo.distanceMeters ?? null,
+        };
+        trip.currentStopIndex = liveProgress.nextStopInfo.order;
+      }
+    }
+
     await trip.save();
 
     if (socketIO) {
@@ -587,6 +613,10 @@ exports.updateTripIntermediateStops = async (req, res) => {
         direction: trip.direction,
         customStops: sanitizedStops,
         routeSegments,
+        nextStop: trip.nextStop,
+        upcomingStops: liveProgress?.upcomingStops || [],
+        etaAvailable: Boolean(liveProgress?.etaAvailable),
+        etaMessage: liveProgress?.etaMessage || '',
       });
     }
 

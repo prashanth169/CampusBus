@@ -53,7 +53,7 @@ const authenticate = async (req, res, next) => {
       });
     }
 
-    if (!user.isActive) {
+    if (user.isActive === false) {
       return res.status(403).json({
         success: false,
         message: 'Account is inactive or unverified. Please complete verification or contact your administrator.',

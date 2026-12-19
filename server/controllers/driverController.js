@@ -8,6 +8,7 @@ const College = require('../models/College');
 const { resolveAdminCollegeScope, assertCollegeAccess } = require('../middleware/auth');
 const { sendEmail } = require('../services/emailService');
 const { createAndSendNotification } = require('../services/notificationService');
+const { computeLiveTripProgress } = require('../services/tripProgressHelper');
 const { fuzzyFilterAndRank } = require('../utils/fuzzySearch');
 const { validateEmail, validateMobile, validatePasswordStrength } = require('../utils/validators');
 const { verifyGoogleRegistrationToken } = require('./authController');
@@ -752,6 +753,22 @@ exports.getMyDriverDashboard = async (req, res) => {
       .sort({ endTime: -1 })
       .limit(5);
 
+    let liveProgress = null;
+    const busLoc = driver.assignedBus?.currentLocation;
+    if (activeTrip && busLoc && typeof busLoc.latitude === 'number' && typeof busLoc.longitude === 'number') {
+      const targetRoute = activeTrip.route || driver.assignedBus?.assignedRoute;
+      liveProgress = await computeLiveTripProgress({
+        route: targetRoute?.toObject ? targetRoute.toObject() : targetRoute,
+        trip: activeTrip,
+        latitude: busLoc.latitude,
+        longitude: busLoc.longitude,
+        heading: busLoc.heading || 0,
+        updatedAt: busLoc.updatedAt,
+        college: driver.collegeId,
+        now: new Date(),
+      });
+    }
+
     return res.status(200).json({
       success: true,
       driver,
@@ -761,6 +778,10 @@ exports.getMyDriverDashboard = async (req, res) => {
       activeTrip,
       students,
       recentTrips,
+      etaAvailable: Boolean(liveProgress?.etaAvailable),
+      etaMessage: liveProgress?.etaMessage || '',
+      upcomingStops: liveProgress?.upcomingStops || [],
+      nextStopInfo: liveProgress?.nextStopInfo || null,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

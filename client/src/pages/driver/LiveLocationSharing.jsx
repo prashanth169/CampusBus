@@ -98,6 +98,13 @@ export default function LiveLocationSharing() {
         if (res.data.activeTrip?.nextStop) {
           setNextStopLive(res.data.activeTrip.nextStop);
         }
+        if (Array.isArray(res.data.upcomingStops)) {
+          setUpcomingStops(res.data.upcomingStops);
+        }
+        setEtaAvailable(Boolean(res.data.etaAvailable));
+        if (res.data.etaMessage) {
+          setEtaMessage(res.data.etaMessage);
+        }
 
         const loc = res.data.bus?.currentLocation;
         if (res.data.activeTrip && loc && typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {

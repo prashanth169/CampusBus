@@ -513,16 +513,31 @@ exports.resendOtp = async (req, res) => {
  */
 exports.login = async (req, res) => {
   try {
-    const { email, password, role } = req.body;
+    const { email, username, userId, password, role } = req.body;
+    const rawIdentifier = String(email || username || userId || '').trim();
 
-    if (!email || !password) {
+    if (!rawIdentifier || !password) {
       return res.status(400).json({
         success: false,
         message: 'Please provide both email and password.',
       });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
+    const normalizedIdentifier = rawIdentifier.toLowerCase();
+    let user = await User.findOne({ email: normalizedIdentifier });
+
+    if (!user && rawIdentifier.includes('@')) {
+      const escaped = normalizedIdentifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      user = await User.findOne({ email: { $regex: `^${escaped}$`, $options: 'i' } });
+    }
+
+    if (!user && !rawIdentifier.includes('@')) {
+      const studentMatch = await Student.findOne({ rollNumber: rawIdentifier.toUpperCase() });
+      if (studentMatch?.user) {
+        user = await User.findById(studentMatch.user);
+      }
+    }
+
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -550,7 +565,7 @@ exports.login = async (req, res) => {
       });
     }
 
-    if (!user.isActive) {
+    if (user.isActive === false) {
       return res.status(403).json({
         success: false,
         message: 'Your account is inactive or deactivated. Please contact the administrator.',
@@ -1155,6 +1170,9 @@ exports.resetPassword = async (req, res) => {
       user.authProvider = 'both';
     }
     user.emailVerified = true;
+    if (user.role !== 'driver' || user.approvalStatus === 'approved') {
+      user.isActive = true;
+    }
     user.tokenVersion = (user.tokenVersion || 0) + 1;
     await user.save();
 
